@@ -80,15 +80,8 @@ func (s *Core5Session) Authenticate(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("body: build hello: %w", err)
 	}
 
-	helloFrame := map[string]any{
-		"type":      auth.TypeHello,
-		"id":        uuid.NewString(),
-		"timestamp": time.Now().UTC(),
-		"body_id":   s.bodyID,
-		"payload":   hello,
-	}
-
-	if err := s.writeFrame(ctx, helloFrame); err != nil {
+	// Body Auth v1 frames are sent directly, without a Doll Link envelope.
+	if err := s.writeFrame(ctx, hello); err != nil {
 		return "", fmt.Errorf("body: send hello: %w", err)
 	}
 
@@ -114,15 +107,7 @@ func (s *Core5Session) Authenticate(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("body: sign proof: %w", err)
 	}
 
-	proofFrame := map[string]any{
-		"type":      auth.TypeProof,
-		"id":        uuid.NewString(),
-		"timestamp": time.Now().UTC(),
-		"body_id":   s.bodyID,
-		"payload":   proof,
-	}
-
-	if err := s.writeFrame(ctx, proofFrame); err != nil {
+	if err := s.writeFrame(ctx, proof); err != nil {
 		return "", fmt.Errorf("body: send proof: %w", err)
 	}
 
