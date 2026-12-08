@@ -3,8 +3,8 @@ package process
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os/exec"
-	"syscall"
 	"time"
 )
 
@@ -42,38 +42,13 @@ func (e *Executor) Execute(ctx context.Context, command string, args []string, e
 	if stdin != "" {
 		cmd.Stdin = bytes.NewBufferString(stdin)
 	}
-	// Start the process
-	err := cmd.Start()
+	err := runCommand(execCtx, cmd)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), stdout.String(), stderr.String(), nil
+	}
 	if err != nil {
-		return -1, "", "", err
+		return -1, stdout.String(), stderr.String(), err
 	}
-	// Wait for the process to finish or context cancellation
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-	select {
-	case <-execCtx.Done():
-		// Context cancelled (either parent ctx or timeout), try to kill the process
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		<-done // Wait for the process to be reaped
-		return -1, stdout.String(), stderr.String(), execCtx.Err()
-	case err = <-done:
-		if err != nil {
-			// Check if the error is due to signal
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				if waitStatus, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-					return waitStatus.ExitStatus(), stdout.String(), stderr.String(), nil
-				}
-			}
-			return -1, stdout.String(), stderr.String(), err
-		}
-		// Success
-		if cmd.ProcessState != nil {
-			return cmd.ProcessState.ExitCode(), stdout.String(), stderr.String(), nil
-		}
-		return 0, stdout.String(), stderr.String(), nil
-	}
+	return 0, stdout.String(), stderr.String(), nil
 }
