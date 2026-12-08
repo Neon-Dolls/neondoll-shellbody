@@ -29,6 +29,9 @@ type blockingExecutor struct {
 }
 
 func (e *blockingExecutor) Execute(ctx context.Context, command string, args []string, env []string, dir string, stdin string, timeout time.Duration) (int, string, string, error) {
+	if command != "sleep" {
+		return e.Executor.Execute(ctx, command, args, env, dir, stdin, timeout)
+	}
 	close(execStarted)
 	<-ctx.Done() // Wait for cancellation
 	close(execCancelled)

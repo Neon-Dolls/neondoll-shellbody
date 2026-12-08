@@ -33,13 +33,22 @@ type Core5Session struct {
 	corePublicKey ed25519.PublicKey
 	adapter       *execution.Core5Adapter
 
-	connMu sync.Mutex
-	closed bool
+	writeMu sync.Mutex // Gorilla permits one concurrent data writer.
 
-	// M12.1d: in-flight execution tracking
-	inFlightMu   sync.Mutex
-	inFlightExec map[string]context.CancelFunc // keyed by execution ID
+	stateMu      sync.Mutex // Serializes admission with shutdown.
+	closing      bool
+	inFlightExec map[string]core5Execution // keyed by execution ID
+	workers      sync.WaitGroup
+	shutdown     sync.Once
+	closeErr     error
 }
+
+type core5Execution struct {
+	requestID string
+	cancel    context.CancelFunc
+}
+
+const core5WriteTimeout = 10 * time.Second
 
 // DialCore5 connects to Core's /ws endpoint. Authentication is not started
 // until Authenticate is called.
@@ -58,7 +67,7 @@ func DialCore5(url string, creds Core5Credentials, adapter *execution.Core5Adapt
 		coreID:        creds.CoreID,
 		corePublicKey: creds.CorePublicKey,
 		adapter:       adapter,
-		inFlightExec:  make(map[string]context.CancelFunc),
+		inFlightExec:  make(map[string]core5Execution),
 	}, nil
 }
 
@@ -84,7 +93,7 @@ func (s *Core5Session) Authenticate(ctx context.Context) (string, error) {
 	}
 
 	// Read the challenge frame from Core
-	challengeData, err := s.readFrame(ctx)
+	challengeData, err := s.readFrame()
 	if err != nil {
 		return "", fmt.Errorf("body: read challenge: %w", err)
 	}
@@ -118,7 +127,7 @@ func (s *Core5Session) Authenticate(ctx context.Context) (string, error) {
 	}
 
 	// Read the accept frame
-	acceptData, err := s.readFrame(ctx)
+	acceptData, err := s.readFrame()
 	if err != nil {
 		return "", fmt.Errorf("body: read accept: %w", err)
 	}
@@ -154,23 +163,27 @@ func (s *Core5Session) AdvertiseCapabilities(ctx context.Context, caps []core5.C
 	return s.writeFrame(ctx, advertisement)
 }
 
-// Serve starts the message handling loop. Returns when the connection closes.
+// Serve handles messages until the session closes, then joins all execution
+// workers before recovery can dial a replacement.
 func (s *Core5Session) Serve(ctx context.Context) error {
-	defer s.cancelInFlightExecutions()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			data, err := s.readFrame(ctx)
-			if err != nil {
-				return err
+	stop := context.AfterFunc(ctx, s.beginShutdown)
+	defer func() {
+		stop()
+		_ = s.Close()
+	}()
+	for ctx.Err() == nil {
+		data, err := s.readFrame()
+		if err == nil {
+			err = s.handleMessage(ctx, data)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			if err := s.handleMessage(ctx, data); err != nil {
-				return err
-			}
+			return err
 		}
 	}
+	return ctx.Err()
 }
 
 func (s *Core5Session) handleMessage(ctx context.Context, data []byte) error {
@@ -188,22 +201,29 @@ func (s *Core5Session) handleMessage(ctx context.Context, data []byte) error {
 	}
 }
 
-// handleExecutionRequest processes an execution.request from Core.
-// M12.1d: Creates a child context that will be cancelled on disconnect.
-// The execution is tracked so it can be cancelled if the transport drops.
-// If another execution is already in-flight, the new request is rejected.
-// Execution runs asynchronously so the Serve loop can detect transport disconnect.
+// Independent requests run asynchronously so Serve can detect a broken
+// transport even while commands are running.
 func (s *Core5Session) handleExecutionRequest(ctx context.Context, data []byte) error {
 	var req core5.ExecutionRequest
 	if err := json.Unmarshal(data, &req); err != nil {
 		return fmt.Errorf("unmarshal execution.request: %w", err)
 	}
 
-	// M12.1d: Check for existing in-flight execution
-	s.inFlightMu.Lock()
-	if len(s.inFlightExec) > 0 {
-		s.inFlightMu.Unlock()
-		// Reject: another execution is in progress
+	s.stateMu.Lock()
+	if s.closing || ctx.Err() != nil {
+		s.stateMu.Unlock()
+		return fmt.Errorf("connection closed")
+	}
+	executionID := req.Payload.ExecutionID
+	if active, exists := s.inFlightExec[executionID]; exists {
+		if active.requestID == req.ID {
+			s.stateMu.Unlock()
+			// An identical correlation key must not complete the original
+			// request with a duplicate failure. Only the original can reply.
+			return nil
+		}
+		s.workers.Add(1)
+		s.stateMu.Unlock()
 		result := &core5.ExecutionResult{
 			Type:          core5.TypeExecutionResult,
 			ID:            uuid.NewString(),
@@ -215,96 +235,86 @@ func (s *Core5Session) handleExecutionRequest(ctx context.Context, data []byte) 
 				ExecutionID: req.Payload.ExecutionID,
 				Status:      core5.ExecutionStatusFailed,
 				Result: map[string]any{
-					"error": "another execution is already in progress",
+					"error": "execution ID is already in progress",
 				},
 			},
 		}
-		return s.writeFrame(ctx, result)
+		go func() {
+			defer s.workers.Done()
+			if err := s.writeFrame(ctx, result); err != nil {
+				s.beginShutdown()
+			}
+		}()
+		return nil
 	}
 
-	// Create a cancellable context for this execution
 	execCtx, cancel := context.WithCancel(ctx)
-	s.inFlightExec[req.Payload.ExecutionID] = cancel
-	s.inFlightMu.Unlock()
+	s.inFlightExec[executionID] = core5Execution{requestID: req.ID, cancel: cancel}
+	s.workers.Add(1)
+	s.stateMu.Unlock()
 
-	// Execute asynchronously so Serve loop can continue and detect disconnect
 	go func() {
+		defer s.workers.Done()
 		defer func() {
-			s.inFlightMu.Lock()
-			delete(s.inFlightExec, req.Payload.ExecutionID)
-			s.inFlightMu.Unlock()
+			cancel()
+			s.stateMu.Lock()
+			delete(s.inFlightExec, executionID)
+			s.stateMu.Unlock()
 		}()
-
 		result := s.adapter.Handle(execCtx, &req)
-
-		// Write result directly; writeFrame handles JSON marshaling
-		_ = s.writeFrame(execCtx, result)
+		if err := s.writeFrame(execCtx, result); err != nil {
+			// Wake the read loop and other workers. This worker cannot
+			// call Close, which would wait for the worker itself.
+			s.beginShutdown()
+		}
 	}()
-
 	return nil
 }
 
-// cancelInFlightExecutions cancels all in-flight execution contexts.
-// This is called when the transport disconnects (M12.1d).
-// The process executor will reap the child processes.
-func (s *Core5Session) cancelInFlightExecutions() {
-	s.inFlightMu.Lock()
-	defer s.inFlightMu.Unlock()
+func (s *Core5Session) beginShutdown() {
+	s.shutdown.Do(func() {
+		s.stateMu.Lock()
+		s.closing = true // No worker may be added once Close can start waiting.
+		for _, active := range s.inFlightExec {
+			active.cancel()
+		}
+		s.stateMu.Unlock()
 
-	for _, cancel := range s.inFlightExec {
-		cancel()
-	}
-	s.inFlightExec = make(map[string]context.CancelFunc)
+		// Gorilla permits Close alongside reads and writes. Never acquire
+		// writeMu here: the writer may be blocked on the socket.
+		s.closeErr = s.conn.Close()
+	})
 }
 
 func (s *Core5Session) writeFrame(ctx context.Context, value any) error {
-	s.connMu.Lock()
-	defer s.connMu.Unlock()
-
-	if s.closed || s.conn == nil {
-		return fmt.Errorf("connection closed")
-	}
-
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(core5WriteTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := s.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	return s.conn.WriteMessage(websocket.TextMessage, data)
 }
 
-func (s *Core5Session) readFrame(ctx context.Context) ([]byte, error) {
-	s.connMu.Lock()
-	conn := s.conn
-	s.connMu.Unlock()
-
-	if conn == nil {
-		return nil, fmt.Errorf("connection closed")
-	}
-
-	_, data, err := conn.ReadMessage()
-	if err != nil {
-		return nil, err
-	}
-	return data, nil
+func (s *Core5Session) readFrame() ([]byte, error) {
+	_, data, err := s.conn.ReadMessage()
+	return data, err
 }
 
-// Close closes the session and underlying transport.
-// M12.1d: Cancels any in-flight executions before closing.
+// Close stops admission, closes the transport, and joins all execution workers.
+// It is safe to call repeatedly or concurrently with Serve.
 func (s *Core5Session) Close() error {
-	s.connMu.Lock()
-	s.closed = true
-	conn := s.conn
-	s.connMu.Unlock()
-
-	s.inFlightMu.Lock()
-	for _, cancel := range s.inFlightExec {
-		cancel()
-	}
-	s.inFlightMu.Unlock()
-
-	if conn != nil {
-		return conn.Close()
-	}
-	return nil
+	s.beginShutdown()
+	s.workers.Wait()
+	return s.closeErr
 }
