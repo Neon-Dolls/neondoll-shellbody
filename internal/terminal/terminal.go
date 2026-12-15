@@ -62,16 +62,33 @@ const (
 // result. On EOF it returns EndEOF; on context cancellation EndCancelled.
 // Durable Body state is never touched here, so a run cannot corrupt it.
 func (t *Terminal) Run(ctx context.Context) (*Result, error) {
+	return t.RunWithWakeup(ctx, nil, nil)
+}
+
+// RunWithWakeup also handles a changing wakeup signal while stdin is idle.
+// The callback runs on the same goroutine as the line handler so they can
+// safely share conversation state. It must replace or clear a handled signal.
+func (t *Terminal) RunWithWakeup(ctx context.Context, wakeup func() <-chan struct{}, onWakeup func() error) (*Result, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	// Lines are read in a goroutine so that a blocked read on stdin does not
 	// prevent clean shutdown on Ctrl-C. A size-1 channel plus the ctx select
 	// means cancellation returns even while a read is pending.
 	lines := make(chan lineResult, 1)
 
-	go t.readLoop(lines)
+	go t.readLoop(ctx, lines)
 
 	res := &Result{}
 	for {
+		var signal <-chan struct{}
+		if wakeup != nil {
+			signal = wakeup()
+		}
 		select {
+		case <-signal:
+			if err := onWakeup(); err != nil {
+				return res, err
+			}
 		case <-ctx.Done():
 			res.EndedBy = EndCancelled
 			return res, nil
@@ -99,20 +116,32 @@ type lineResult struct {
 }
 
 // readLoop reads lines and sends them to ch until EOF or error.
-func (t *Terminal) readLoop(ch chan<- lineResult) {
-	for {
+func (t *Terminal) readLoop(ctx context.Context, ch chan<- lineResult) {
+	send := func(result lineResult) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case ch <- result:
+			return true
+		}
+	}
+	for ctx.Err() == nil {
 		line, err := t.in.ReadString('\n')
 		if err != nil {
 			// Deliver a final partial line (e.g. "hello" without trailing
 			// newline) before signalling EOF. The partial has no trailing
 			// newline, so it must not go through trimNewline.
 			if len(line) > 0 && err == io.EOF {
-				ch <- lineResult{line: stripCR(line)}
+				if !send(lineResult{line: stripCR(line)}) {
+					return
+				}
 			}
-			ch <- lineResult{err: err}
+			send(lineResult{err: err})
 			return
 		}
-		ch <- lineResult{line: trimNewline(line)}
+		if !send(lineResult{line: trimNewline(line)}) {
+			return
+		}
 	}
 }
 

@@ -77,8 +77,8 @@ func TestExecutionResultSerialization(t *testing.T) {
 		defer conn.Close()
 
 		// Read hello
-		_, _, err = conn.ReadMessage()
-		if err != nil {
+		var hello auth.Hello
+		if err := conn.ReadJSON(&hello); err != nil {
 			return
 		}
 
@@ -89,7 +89,7 @@ func TestExecutionResultSerialization(t *testing.T) {
 			CoreID:    coreID,
 			BodyID:    bodyID,
 			SessionID: "test-session",
-			BodyNonce: mustNonceForCore5(t),
+			BodyNonce: hello.BodyNonce,
 			CoreNonce: mustNonceForCore5(t),
 			ExpiresAt: time.Now().Add(30 * time.Second),
 			Algorithm: auth.AlgorithmEd25519,
@@ -258,8 +258,8 @@ func TestCore5SessionHandlesDisconnectDuringExecution(t *testing.T) {
 		defer conn.Close()
 
 		// Read hello
-		_, _, err = conn.ReadMessage()
-		if err != nil {
+		var hello auth.Hello
+		if err := conn.ReadJSON(&hello); err != nil {
 			return
 		}
 
@@ -270,7 +270,7 @@ func TestCore5SessionHandlesDisconnectDuringExecution(t *testing.T) {
 			CoreID:    coreID,
 			BodyID:    bodyID,
 			SessionID: "test-session",
-			BodyNonce: mustNonceForCore5(t),
+			BodyNonce: hello.BodyNonce,
 			CoreNonce: mustNonceForCore5(t),
 			ExpiresAt: time.Now().Add(30 * time.Second),
 			Algorithm: auth.AlgorithmEd25519,
@@ -438,8 +438,8 @@ func TestCore5SessionNoReplayAfterReconnect(t *testing.T) {
 		mu.Unlock()
 
 		// Read hello
-		_, _, err = conn.ReadMessage()
-		if err != nil {
+		var hello auth.Hello
+		if err := conn.ReadJSON(&hello); err != nil {
 			return
 		}
 
@@ -450,7 +450,7 @@ func TestCore5SessionNoReplayAfterReconnect(t *testing.T) {
 			CoreID:    coreID,
 			BodyID:    bodyID,
 			SessionID: fmt.Sprintf("session-%d", connNum),
-			BodyNonce: mustNonceForCore5(t),
+			BodyNonce: hello.BodyNonce,
 			CoreNonce: mustNonceForCore5(t),
 			ExpiresAt: time.Now().Add(30 * time.Second),
 			Algorithm: auth.AlgorithmEd25519,

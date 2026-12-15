@@ -27,6 +27,14 @@ import (
 // covered by TestExecutionResultSerialization and the recovery test below.
 func core5ExecutionSocket(t *testing.T, ctx context.Context) (*Core5Session, *websocket.Conn, <-chan error) {
 	t.Helper()
+	sess, peer := core5Socket(t)
+	done := make(chan error, 1)
+	go func() { done <- sess.Serve(ctx) }()
+	return sess, peer, done
+}
+
+func core5Socket(t *testing.T) (*Core5Session, *websocket.Conn) {
+	t.Helper()
 	peers := make(chan *websocket.Conn, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := testUpgrader.Upgrade(w, r, nil)
@@ -53,9 +61,7 @@ func core5ExecutionSocket(t *testing.T, ctx context.Context) (*Core5Session, *we
 	t.Cleanup(func() { _ = peer.Close() })
 	_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_ = peer.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	done := make(chan error, 1)
-	go func() { done <- sess.Serve(ctx) }()
-	return sess, peer, done
+	return sess, peer
 }
 
 func core5Request(id, executionID, command string, args ...string) core5.ExecutionRequest {

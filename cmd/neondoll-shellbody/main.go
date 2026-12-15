@@ -52,7 +52,7 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("neondoll-shellbody", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
-	// Modes (mutually exclusive, in priority order below).
+	// Modes (in priority order; --converse may be combined with --serve-core5).
 	statusMode := fs.Bool("status", false, "print the persisted Body identity and pairing status")
 	initMode := fs.Bool("init", false, "initialize a fresh state directory with a new Body identity and exit")
 	pairMode := fs.String("pair", "", "pair with a Core by consuming an invitation JSON file, then exit")
@@ -60,7 +60,7 @@ func run(args []string) error {
 	enrollMode := fs.String("enroll", "", "enroll as a Body with a Core 4 instance by consuming an invitation JSON file (requires --core-url; Core identity is discovered via GET /v1/core/identity unless --core-id/--core-key are supplied)")
 	enrollOwnerMode := fs.Bool("enroll-owner", false, "run the owner-approved Core 4 enrollment ceremony: begin a body_request, print the approval code for `neondollctl body approve CODE`, poll until the owner's decision is recorded, and persist the receipt (requires --core-url; discovers Core identity unless --core-id/--core-key are supplied)")
 	serveMode := fs.String("serve", "", "run a Core 4 Doll Link execution session against a Core ws URL (e.g. ws://host:port/ws)")
-	serveCore5Mode := fs.String("serve-core5", "", "run a Core 5 Doll Link execution session against a Core ws URL (e.g. ws://host:port/ws)")
+	serveCore5Mode := fs.String("serve-core5", "", "run Core-authorized execution against a Core ws URL; combine with --converse at the same URL to share the connection")
 	converseMode := fs.String("converse", "", "open a real Core 5 Interaction Session and run the terminal conversation against a Core ws URL (e.g. ws://host:port/ws)")
 	dollID := fs.String("doll", "core", "which Doll to address in --converse (default: core, the Core's local Doll)")
 
@@ -106,10 +106,15 @@ func run(args []string) error {
 		return enrollOwner(store, *coreURL, *coreID, *coreKey)
 	case *serveMode != "":
 		return serve(store, *serveMode)
+	case *serveCore5Mode != "" && *converseMode != "":
+		if *serveCore5Mode != *converseMode {
+			return errors.New("--converse and --serve-core5 must use the same Core WebSocket URL")
+		}
+		return converse(store, *converseMode, *dollID, true)
 	case *serveCore5Mode != "":
 		return serveCore5(store, *serveCore5Mode)
 	case *converseMode != "":
-		return converse(store, *converseMode, *dollID)
+		return converse(store, *converseMode, *dollID, false)
 	case *connectMode:
 		return connect(store)
 	default:
@@ -566,7 +571,7 @@ func loadEnrollmentMaterial(store *body.Store) (m *enrollmentMaterial, err error
 // Core 5 Interaction Session, and lets the human type lines that stream through
 // the session as message events — displaying each Doll response — then closes
 // the session cleanly on end of input (Ctrl-D / Ctrl-C).
-func converse(store *body.Store, wsURL, doll string) error {
+func converse(store *body.Store, wsURL, doll string, withExecution bool) error {
 	if wsURL == "" {
 		return errors.New("--converse requires a Core ws URL (e.g. ws://host:port/ws)")
 	}
@@ -585,6 +590,23 @@ func converse(store *body.Store, wsURL, doll string) error {
 		CoreID:        mat.Record.CoreID,
 		CorePublicKey: ed25519.PublicKey(mat.PublicKey),
 	}
+	dial := func(ctx context.Context) (interaction.Session, string, error) {
+		fs, id, err := body.DialFrameSession(ctx, wsURL, creds, execution.AdvertisedCore4())
+		if err != nil {
+			return interaction.Session{}, "", err
+		}
+		return interaction.Session{Write: fs.Write, Read: fs.Read, Close: fs.Close}, id, nil
+	}
+	if withExecution {
+		adapter := execution.NewCore5(process.NewExecutor(), 30*time.Second)
+		dial = func(ctx context.Context) (interaction.Session, string, error) {
+			fs, id, err := body.DialCore5Frames(ctx, wsURL, body.Core5Credentials(creds), adapter)
+			if err != nil {
+				return interaction.Session{}, "", err
+			}
+			return interaction.Session{Write: fs.Write, Read: fs.Read, Close: fs.Close, Done: fs.Done()}, id, nil
+		}
+	}
 	// Build a Dialer that reuses the existing authenticated connection +
 	// recovery machinery: every call re-dials /ws, performs a fresh Body Auth
 	// v1 handshake, and re-advertises capabilities. RunConversation uses it for
@@ -593,7 +615,7 @@ func converse(store *body.Store, wsURL, doll string) error {
 	var dials int
 	dialer := func(dctx context.Context) (interaction.Session, error) {
 		dials++
-		fs, sessionID, derr := body.DialFrameSession(dctx, wsURL, creds, execution.AdvertisedCore4())
+		sess, sessionID, derr := dial(dctx)
 		if derr != nil {
 			// Dial or auth failure: surfaced to RunConversation, which
 			// reuses the recovery loop's classification — retry transient
@@ -606,11 +628,7 @@ func converse(store *body.Store, wsURL, doll string) error {
 		} else {
 			fmt.Printf("reconnected to Core (auth session=%s); re-selecting the shell session\n", sessionID)
 		}
-		return interaction.Session{
-			Write: fs.Write,
-			Read:  fs.Read,
-			Close: fs.Close,
-		}, nil
+		return sess, nil
 	}
 
 	// StatusReporter writes connection diagnostics to stderr, keeping stdout

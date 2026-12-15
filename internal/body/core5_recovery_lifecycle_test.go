@@ -67,10 +67,11 @@ func TestCore5RecoveryWaitsForCleanupAndDoesNotReplay(t *testing.T) {
 				t.Fatalf("expected %s, got %s (%v)", want, frame.Type, err)
 			}
 		}
-		readType(auth.TypeHello)
+		var hello auth.Hello
+		readCanonicalAuthFrame(t, peer, auth.TypeHello, &hello)
 		challenge := auth.Challenge{
 			Version: auth.Version, Type: auth.TypeChallenge, CoreID: coreID, BodyID: bodyID, SessionID: sessionID,
-			BodyNonce: mustNonceForCore5(t), CoreNonce: mustNonceForCore5(t),
+			BodyNonce: hello.BodyNonce, CoreNonce: mustNonceForCore5(t),
 			ExpiresAt: time.Now().Add(time.Minute), Algorithm: auth.AlgorithmEd25519,
 		}
 		if err := auth.SignChallenge(corePriv, &challenge); err != nil {

@@ -61,6 +61,26 @@ reproduce commands, and the one **blocked** step (guard-authorized shell
 execution is unavailable in the released Core; the smallest Core-side follow-up
 is specified there). The harness is opt-in and not part of `go test ./...`.
 
+## Terminal chat and authorized execution on one Core connection
+
+With the Body already enrolled, use both flags with the same Core WebSocket URL:
+
+```sh
+neondoll-shellbody --state-dir ./state \
+  --converse ws://127.0.0.1:8080/ws --serve-core5 ws://127.0.0.1:8080/ws
+```
+
+The process uses one Body Auth v1 connection for terminal interaction and
+Core-authorized `process.run`. Terminal input is conversation, not a local
+command line. Execution is dispatched through Core's Registry and Guard, and
+runs independently of terminal replies. If the transport drops, the Body
+cancels and reaps in-flight children without replaying requests, reconnects
+with the same enrolled identity, and re-selects the same durable conversation
+session before sending more terminal input. EOF ends the combined mode; use
+`--serve-core5` alone for a headless worker or `--converse` alone for chat.
+See the [real-Core acceptance harness](test/deploy/combined/README.md) for the
+pinned Core revision and the reproducible one-connection interruption test.
+
 ---
 ## Build
 
