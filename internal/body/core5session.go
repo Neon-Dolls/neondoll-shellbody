@@ -60,7 +60,7 @@ func dialCore5(ctx context.Context, url string, creds Core5Credentials, adapter 
 	if len(creds.CorePublicKey) == 0 {
 		return nil, fmt.Errorf("body: Core public key is required for authentication")
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, url, nil)
+	conn, err := dialWebSocket(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("body: dial %s: %w", url, err)
 	}

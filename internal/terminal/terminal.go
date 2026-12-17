@@ -12,6 +12,7 @@ package terminal
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -57,6 +58,9 @@ const (
 	EndCancelled = "cancelled"
 )
 
+// ErrQueueFull indicates that dispatch stopped with unsent input.
+var ErrQueueFull = errors.New("terminal: reconnect queue full; discarding unsent input")
+
 // Run drives the interactive loop until clean EOF or ctx cancellation
 // (Ctrl-C / SIGINT). It reads each line, applies the reflex, and writes the
 // result. On EOF it returns EndEOF; on context cancellation EndCancelled.
@@ -65,10 +69,12 @@ func (t *Terminal) Run(ctx context.Context) (*Result, error) {
 	return t.RunWithWakeup(ctx, nil, nil)
 }
 
-// RunWithWakeup also handles a changing wakeup signal while stdin is idle.
-// The callback runs on the same goroutine as the line handler so they can
-// safely share conversation state. It must replace or clear a handled signal.
-func (t *Terminal) RunWithWakeup(ctx context.Context, wakeup func() <-chan struct{}, onWakeup func() error) (*Result, error) {
+// RunWithWakeup also handles a changing wakeup signal. state receives whether
+// any lines await dispatch and returns the signal and whether dispatch is ready.
+// While paused, the loop still reads stdin so EOF can abandon unsent lines.
+// Both callbacks run on the line handler's goroutine; onWakeup must replace or
+// clear a handled signal.
+func (t *Terminal) RunWithWakeup(ctx context.Context, state func(hasInput bool) (signal <-chan struct{}, ready bool), onWakeup func() error) (*Result, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Lines are read in a goroutine so that a blocked read on stdin does not
@@ -79,13 +85,68 @@ func (t *Terminal) RunWithWakeup(ctx context.Context, wakeup func() <-chan struc
 	go t.readLoop(ctx, lines)
 
 	res := &Result{}
+	// Keep draining paused input for EOF, but don't buffer an unlimited stream
+	// from a pipe if the consumer never becomes ready.
+	const maxQueuedLines = 64
+	var queue []string
+	accept := func(lr lineResult) (bool, error) {
+		if lr.err == io.EOF {
+			res.EndedBy = EndEOF
+			return true, nil
+		}
+		if lr.err != nil {
+			return true, lr.err
+		}
+		res.LinesIn++
+		if len(queue) == maxQueuedLines {
+			return true, ErrQueueFull
+		}
+		queue = append(queue, lr.line)
+		return false, nil
+	}
 	for {
+		if ctx.Err() != nil {
+			res.EndedBy = EndCancelled
+			return res, nil
+		}
 		var signal <-chan struct{}
-		if wakeup != nil {
-			signal = wakeup()
+		ready := true
+		if state != nil {
+			signal, ready = state(len(queue) != 0)
+		}
+		if ready && len(queue) != 0 {
+			// Handle a known disconnect before dispatching a line.
+			select {
+			case <-signal:
+				if err := onWakeup(); err != nil {
+					return res, err
+				}
+				continue
+			default:
+			}
+			line := queue[0]
+			n := res.LinesIn - len(queue) + 1
+			queue[0] = ""
+			queue = queue[1:]
+			if _, err := fmt.Fprintln(t.out, t.fn(line, n)); err != nil {
+				return res, err
+			}
+			continue
 		}
 		select {
 		case <-signal:
+			// EOF already buffered while paused takes precedence over resume.
+			// If we read another line instead, loop and probe again.
+			if !ready {
+				select {
+				case lr := <-lines:
+					if stop, err := accept(lr); stop {
+						return res, err
+					}
+					continue
+				default:
+				}
+			}
 			if err := onWakeup(); err != nil {
 				return res, err
 			}
@@ -93,16 +154,7 @@ func (t *Terminal) RunWithWakeup(ctx context.Context, wakeup func() <-chan struc
 			res.EndedBy = EndCancelled
 			return res, nil
 		case lr := <-lines:
-			switch {
-			case lr.err == io.EOF:
-				res.EndedBy = EndEOF
-				return res, nil
-			case lr.err != nil:
-				return res, lr.err
-			}
-			res.LinesIn++
-			reply := t.fn(lr.line, res.LinesIn)
-			if _, err := fmt.Fprintln(t.out, reply); err != nil {
+			if stop, err := accept(lr); stop {
 				return res, err
 			}
 		}
