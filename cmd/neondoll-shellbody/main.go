@@ -49,8 +49,18 @@ func main() {
 
 // run parses flags and dispatches to the requested mode.
 func run(args []string) error {
+	if len(args) == 0 {
+		return attachLocalChat()
+	}
+	if args[0] == "daemon" {
+		return runDaemon(args[1:])
+	}
 	fs := flag.NewFlagSet("neondoll-shellbody", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: neondoll-shellbody (attach to local chat)\n       neondoll-shellbody daemon [options]\n       neondoll-shellbody [legacy flags]")
+		fs.PrintDefaults()
+	}
 
 	// Modes (in priority order; --converse may be combined with --serve-core5).
 	statusMode := fs.Bool("status", false, "print the persisted Body identity and pairing status")
@@ -598,14 +608,7 @@ func converse(store *body.Store, wsURL, doll string, withExecution bool) error {
 		return interaction.Session{Write: fs.Write, Read: fs.Read, Close: fs.Close}, id, nil
 	}
 	if withExecution {
-		adapter := execution.NewCore5(process.NewExecutor(), 30*time.Second)
-		dial = func(ctx context.Context) (interaction.Session, string, error) {
-			fs, id, err := body.DialCore5Frames(ctx, wsURL, body.Core5Credentials(creds), adapter)
-			if err != nil {
-				return interaction.Session{}, "", err
-			}
-			return interaction.Session{Write: fs.Write, Read: fs.Read, Close: fs.Close, Done: fs.Done()}, id, nil
-		}
+		dial = combinedDialer(wsURL, creds)
 	}
 	// Build a Dialer that reuses the existing authenticated connection +
 	// recovery machinery: every call re-dials /ws, performs a fresh Body Auth
