@@ -456,7 +456,8 @@ func TestRunConversationResumesSameSessionAcrossDrop(t *testing.T) {
 	if _, err := w.Write([]byte("two\n")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	// EOF after the second line ends the (resumed) conversation cleanly.
+	// EOF after the second interaction is sent ends the resumed conversation.
+	_ = drainWritten(t, ok, 2) // select + interaction
 	_ = w.Close()
 	select {
 	case res := <-done:
@@ -1177,6 +1178,7 @@ func TestStatusReporterTransitions(t *testing.T) {
 	if _, err := w.Write([]byte("two\n")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	_ = drainWritten(t, ok, 2) // select + interaction
 	_ = w.Close()
 
 	select {
@@ -1314,6 +1316,7 @@ func TestInterruptedInteractionNeverResent(t *testing.T) {
 	if _, err := w.Write([]byte("second message\n")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	_ = drainWritten(t, ok, 2) // select + interaction
 	_ = w.Close()
 
 	select {
@@ -1410,6 +1413,7 @@ func TestRunConversationStatusTransitions(t *testing.T) {
 	if _, err := w.Write([]byte("second\n")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	_ = drainWritten(t, ok, 2) // select + interaction
 	_ = w.Close()
 
 	select {
@@ -1476,6 +1480,7 @@ func TestRunConversationInterruptedInteractionNeverResent(t *testing.T) {
 	if _, err := w.Write([]byte("second message\n")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	_ = drainWritten(t, ok, 2) // select + interaction
 	_ = w.Close()
 
 	select {
@@ -1674,6 +1679,7 @@ func TestSelectSessionWithRetrySuccessEmitsOnResumedOnce(t *testing.T) {
 	if _, err := w.Write([]byte("second\n")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	_ = drainWritten(t, ok, 2) // select + interaction
 	_ = w.Close()
 
 	select {
@@ -1878,6 +1884,7 @@ func TestInterruptedInteractionNeverAutoResent(t *testing.T) {
 	if _, err := w.Write([]byte("second message\n")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	_ = drainWritten(t, ok, 2) // select + interaction
 	_ = w.Close()
 
 	select {

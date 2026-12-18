@@ -26,6 +26,13 @@ func buildBin(t *testing.T) string {
 	return bin
 }
 
+func TestCombinedModeRejectsDifferentCoreEndpoints(t *testing.T) {
+	err := run([]string{"--state-dir", t.TempDir(), "--converse", "ws://localhost:27180/ws", "--serve-core5", "ws://localhost:27181/ws"})
+	if err == nil || !strings.Contains(err.Error(), "must use the same Core WebSocket URL") {
+		t.Fatalf("expected mismatched endpoints to fail before enrollment or dialing, got %v", err)
+	}
+}
+
 // M1 acceptance proof:
 //  1. initialize a fresh state directory and record the Body ID
 //  2. exit

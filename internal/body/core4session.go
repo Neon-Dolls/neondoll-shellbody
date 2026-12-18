@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -53,10 +54,14 @@ type Core4Session struct {
 // DialCore4 connects to Core's /ws endpoint. Authentication is not started
 // until Authenticate is called.
 func DialCore4(url string, creds Credentials, adapter *execution.Adapter) (*Core4Session, error) {
+	return dialCore4(context.Background(), url, creds, adapter)
+}
+
+func dialCore4(ctx context.Context, url string, creds Credentials, adapter *execution.Adapter) (*Core4Session, error) {
 	if len(creds.CorePublicKey) == 0 {
 		return nil, fmt.Errorf("body: Core public key is required for authentication")
 	}
-	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	conn, err := dialWebSocket(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("body: dial %s: %w", url, err)
 	}
@@ -68,6 +73,32 @@ func DialCore4(url string, creds Credentials, adapter *execution.Adapter) (*Core
 		corePublicKey: creds.CorePublicKey,
 		adapter:       adapter,
 	}, nil
+}
+
+func dialWebSocket(ctx context.Context, url string) (*websocket.Conn, error) {
+	dialer := *websocket.DefaultDialer
+	// Gorilla uses the context for TCP/TLS but an HTTP upgrade read only
+	// observes the deadline. Close the socket if canceled mid-upgrade.
+	netDialer := &net.Dialer{}
+	var stop func() bool
+	dialer.NetDialContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		conn, err := netDialer.DialContext(dialCtx, network, address)
+		if err == nil {
+			stop = context.AfterFunc(ctx, func() { _ = conn.Close() })
+		}
+		return conn, err
+	}
+	conn, _, err := dialer.DialContext(ctx, url, nil)
+	if stop != nil {
+		stop()
+	}
+	if ctx.Err() != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, ctx.Err()
+	}
+	return conn, err
 }
 
 // FrameSession is a narrow, exported view of an authenticated Core Doll Link
@@ -87,7 +118,7 @@ type FrameSession struct {
 // closed on a dial or auth rejection (never retries a permanent denial) and the
 // caller is responsible for Close.
 func DialFrameSession(ctx context.Context, url string, creds Credentials, advertised []core4.Capability) (*FrameSession, string, error) {
-	sess, err := DialCore4(url, creds, nil)
+	sess, err := dialCore4(ctx, url, creds, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -275,8 +306,23 @@ func (s *Core4Session) readFrameDeadline(ctx context.Context, deadline time.Time
 func (s *Core4Session) writeJSON(ctx context.Context, value any) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_ = s.conn.SetWriteDeadline(time.Now().Add(writeDeadline))
-	return s.conn.WriteJSON(value)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(writeDeadline)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := s.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = s.conn.Close() })
+	err := s.conn.WriteJSON(value)
+	stop()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 const (

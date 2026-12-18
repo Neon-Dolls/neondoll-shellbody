@@ -98,7 +98,10 @@ func (f StatusReporterFunc) OnPermanentFailure(reason string) {
 type Session struct {
 	Write func(ctx context.Context, value any) error
 	Read  func(ctx context.Context) ([]byte, error)
+	// Close shuts down the transport and joins its workers before returning.
 	Close func() error
+	// Done is optional; a closed channel reports that the transport has stopped.
+	Done <-chan struct{}
 }
 
 // Dialer produces a fresh authenticated Core transport for a (re)connect. Each
@@ -107,6 +110,7 @@ type Session struct {
 // machinery (body.Core4Session via DialFrameSession in the CLI; scripted fakes
 // in tests). The CLI wraps this so a reconnect re-authenticates rather than
 // reusing a stale, possibly-revoked credential on a dead socket.
+// A returned transport may use ctx for its lifetime, not just its handshake.
 type Dialer func(ctx context.Context) (Session, error)
 
 // OpenResult names the fields of a completed session open.
@@ -306,7 +310,7 @@ func waitFor(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// ensureResumed returns the conversation to a live, authenticated, resumed
+// resumeTransport installs a live, authenticated, resumed
 // transport after a transport drop. It uses SelectSessionWithRetry to
 // re-dial via the Dialer (which performs a fresh Body Authentication v1
 // and re-advertises capabilities), retrying transient dial failures with
@@ -319,12 +323,8 @@ func waitFor(ctx context.Context, d time.Duration) error {
 // Transport failures during session.select are retried with fresh authentication
 // and bounded backoff. Explicit Core rejections (session_unavailable, closed,
 // revoked, non-active status) fail closed immediately — never retried.
-// SelectSessionWithRetry handles OnReconnecting; this function handles
-// OnResumed and OnPermanentFailure after verifying session ID continuity.
-func ensureResumed(ctx context.Context, c *chat, reporter StatusReporter) error {
-	if c.connected {
-		return nil
-	}
+// The caller reports OnResumed only once it owns the new transport.
+func resumeTransport(ctx context.Context, c *chat, reporter StatusReporter) error {
 	// SelectSessionWithRetry handles dialing, select, and retry logic
 	// including OnReconnecting on each attempt. Returns resumed session ID,
 	// the authenticated session, and error (wrapped in PermanentError for
@@ -346,8 +346,6 @@ func ensureResumed(ctx context.Context, c *chat, reporter StatusReporter) error 
 		_ = sess.Close()
 		return fmt.Errorf("body: interaction: session.select returned %q, want %q", resumed, c.sid)
 	}
-	// Session ID verified - emit OnResumed exactly once
-	reporter.OnResumed(resumed)
 	c.live = sess
 	c.connected = true
 	return nil
@@ -505,20 +503,60 @@ func RunConversation(ctx context.Context, dialer Dialer, dollID string, in io.Re
 	reporter.OnConnected(sid)
 
 	childCtx, childCancel := context.WithCancel(ctx)
-	// fatalSlot owns the error storage that the per-line closure writes
-	// through fatal. It is read only after Run returns, so it stays within
-	// RunConversation's frame for the whole synchronous Run.
-	var fatalSlot error
-	var fatal *error = &fatalSlot
+	defer childCancel()
 
-	fn := func(line string, n int) string {
-		// A dropped conversation is reconnected and its session resumed before
-		// the next input is sent; a failure here is fatal (fail closed).
-		if rerr := ensureResumed(childCtx, c, reporter); rerr != nil {
-			*fatal = rerr
-			childCancel()
-			return "! " + errorText(rerr)
+	var liveCancel context.CancelFunc
+	closeLive := func() {
+		if c.connected {
+			_ = c.live.Close()
+			c.connected = false
 		}
+		if liveCancel != nil {
+			liveCancel()
+			liveCancel = nil
+		}
+	}
+	defer closeLive()
+	disconnect := func() {
+		if c.connected {
+			closeLive()
+			reporter.OnDisconnected()
+		}
+	}
+	checkDisconnect := func() {
+		select {
+		case <-c.live.Done:
+			disconnect()
+		default:
+		}
+	}
+
+	// Idle recovery owns c and the reporter until done closes. The terminal
+	// can still observe EOF without racing the dial, select, or worker joins.
+	type idleResume struct {
+		done   chan struct{}
+		cancel context.CancelFunc
+		err    error
+	}
+	var pending *idleResume
+	finishIdle := func(adopt bool) error {
+		<-pending.done
+		err := pending.err
+		if err == nil && adopt {
+			// The dialer's context also powers the live transport. Keep it
+			// alive until disconnect or conversation shutdown, not just select.
+			liveCancel = pending.cancel
+			reporter.OnResumed(c.sid)
+		} else {
+			pending.cancel()
+			// On abandonment, a select racing cancellation may still have
+			// installed a transport. Join it before dialing cleanup.
+			closeLive()
+		}
+		pending = nil
+		return err
+	}
+	fn := func(line string, n int) string {
 		reply, kind, err := SendLine(childCtx, c.live, c.sid, dollID, line)
 		switch kind {
 		case ErrCore:
@@ -528,9 +566,7 @@ func RunConversation(ctx context.Context, dialer Dialer, dollID string, in io.Re
 			// unknown. Do not resend it (duplication) and do not assume it
 			// succeeded. Drop the transport; the next input reconnects and
 			// resumes the same session.
-			_ = c.live.Close()
-			c.connected = false
-			reporter.OnDisconnected()
+			disconnect()
 			return "! connection interrupted; outcome unknown — reconnect and re-send if it did not land"
 		default:
 			return reply
@@ -538,23 +574,52 @@ func RunConversation(ctx context.Context, dialer Dialer, dollID string, in io.Re
 	}
 
 	tm := terminal.New(in, out, fn)
-	res, rerr := tm.Run(childCtx)
-	if *fatal != nil {
-		return res, *fatal
+	startRecovery := func() {
+		disconnect()
+		resumeCtx, cancel := context.WithCancel(childCtx)
+		attempt := &idleResume{done: make(chan struct{}), cancel: cancel}
+		pending = attempt
+		go func() {
+			attempt.err = resumeTransport(resumeCtx, c, reporter)
+			close(attempt.done)
+		}()
 	}
-	if rerr != nil {
-		return res, rerr
+	res, rerr := tm.RunWithWakeup(childCtx, func(hasInput bool) (<-chan struct{}, bool) {
+		// If the previous send discovered the disconnect and the transport
+		// has no Done signal, the next queued line starts recovery instead.
+		if pending == nil && !c.connected && hasInput {
+			startRecovery()
+		}
+		if pending != nil {
+			return pending.done, false
+		}
+		return c.live.Done, c.connected
+	}, func() error {
+		if childCtx.Err() != nil {
+			return nil // Let the terminal report cancellation before adoption.
+		}
+		if pending != nil {
+			return finishIdle(true) // The wakeup channel has already closed.
+		}
+		startRecovery()
+		return nil
+	})
+	cleanUp := res != nil && (res.EndedBy == terminal.EndEOF || errors.Is(rerr, terminal.ErrQueueFull))
+	// Charge the time spent stopping a pending reconnect to the EOF budget.
+	deadline := time.Now().Add(closeAfterDisconnectDeadline)
+	if pending != nil {
+		pending.cancel()
+		_ = finishIdle(false)
 	}
-	// Close the session cleanly only on a genuine end of input while still
-	// connected; cancelled/failed conversations are already beyond a clean
-	// close, and a disconnected EOF leaves the durable session active (it can
-	// be resumed or closed by a later client). This matches Core's semantics:
-	// a transport disconnect never closes the Interaction Session.
-	if res != nil && res.EndedBy == terminal.EndEOF {
+	// A transport disconnect never closes the durable Interaction Session.
+	// EOF and queue overflow both stop input and attempt a clean close.
+	if cleanUp {
+		checkDisconnect()
 		if c.connected {
-			// We're still connected — clean close is straightforward.
-			if err := CloseSession(ctx, c.live, c.sid); err != nil {
-				return res, fmt.Errorf("body: interaction: close session: %w", err)
+			closeCtx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			if err := CloseSession(closeCtx, c.live, c.sid); err != nil {
+				return res, errors.Join(rerr, fmt.Errorf("body: interaction: session %q may still be active on Core (clean close failed): %w", c.sid, err))
 			}
 		} else {
 			// EOF arrived after a transport disconnect. The Core session is
@@ -562,13 +627,12 @@ func RunConversation(ctx context.Context, dialer Dialer, dollID string, in io.Re
 			// properly rather than silently leaving it open. If reconnect
 			// fails permanently, return an explicit error indicating the
 			// session remains open on Core.
-			deadline := time.Now().Add(closeAfterDisconnectDeadline)
 			if cerr := closeSessionAfterDisconnect(ctx, c.dialer, c.sid, c.reconnect, c.maxReconnect, deadline, reporter); cerr != nil {
-				return res, fmt.Errorf("body: interaction: session %q still active on Core (clean close failed): %w", c.sid, cerr)
+				return res, errors.Join(rerr, fmt.Errorf("body: interaction: session %q may still be active on Core (clean close failed): %w", c.sid, cerr))
 			}
 		}
 	}
-	return res, nil
+	return res, rerr
 }
 
 // awaitReply reads frames until the response correlated with msgID arrives.
@@ -722,7 +786,7 @@ func closeSessionAfterDisconnect(ctx context.Context, dialer Dialer, sessionID s
 		// and ensures we return our custom error with session ID before
 		// closeCtx.Err() returns the raw "context deadline exceeded")
 		if !deadline.IsZero() && time.Now().After(deadline) {
-			return fmt.Errorf("body: interaction: close session deadline exceeded (session %q still active on Core)", sessionID)
+			return fmt.Errorf("body: interaction: close session %q: %w", sessionID, context.DeadlineExceeded)
 		}
 		if err := closeCtx.Err(); err != nil {
 			// If context is cancelled but our explicit deadline hasn't fired yet,
@@ -740,7 +804,7 @@ func closeSessionAfterDisconnect(ctx context.Context, dialer Dialer, sessionID s
 			// Check deadline first - if our deadline fired during dial,
 			// return custom error with session ID rather than raw ctx.Err()
 			if !deadline.IsZero() && time.Now().After(deadline) {
-				return fmt.Errorf("body: interaction: close session deadline exceeded (session %q still active on Core)", sessionID)
+				return fmt.Errorf("body: interaction: close session %q: %w", sessionID, context.DeadlineExceeded)
 			}
 			if closeCtx.Err() != nil {
 				return closeCtx.Err()
@@ -753,7 +817,7 @@ func closeSessionAfterDisconnect(ctx context.Context, dialer Dialer, sessionID s
 		}
 		// Dial succeeded. First, select the session to verify it's still
 		// active and owned by this Body before attempting to close it.
-		// This matches the pattern used in ensureResumed/SelectSessionWithRetry.
+		// This matches the pattern used in SelectSessionWithRetry.
 		resumed, serr := SelectSession(closeCtx, sess, "sc_"+uuid.NewString(), sessionID)
 		if serr != nil {
 			_ = sess.Close()
@@ -776,7 +840,7 @@ func closeSessionAfterDisconnect(ctx context.Context, dialer Dialer, sessionID s
 			// Transport failure - retry with fresh auth
 			// Check deadline first - if our deadline fired, return custom error
 			if !deadline.IsZero() && time.Now().After(deadline) {
-				return fmt.Errorf("body: interaction: close session deadline exceeded (session %q still active on Core)", sessionID)
+				return fmt.Errorf("body: interaction: close session %q: %w", sessionID, context.DeadlineExceeded)
 			}
 			if closeCtx.Err() != nil {
 				return closeCtx.Err()
@@ -814,7 +878,7 @@ func closeSessionAfterDisconnect(ctx context.Context, dialer Dialer, sessionID s
 			// Transport failure - retry
 			// Check deadline first - if our deadline fired, return custom error
 			if !deadline.IsZero() && time.Now().After(deadline) {
-				return fmt.Errorf("body: interaction: close session deadline exceeded (session %q still active on Core)", sessionID)
+				return fmt.Errorf("body: interaction: close session %q: %w", sessionID, context.DeadlineExceeded)
 			}
 			if closeCtx.Err() != nil {
 				return closeCtx.Err()

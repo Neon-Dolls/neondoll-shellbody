@@ -340,27 +340,14 @@ func RunCore5Recovery(ctx context.Context, cfg Core5RecoveryConfig) error {
 
 // connectOnceCore5 performs one full Core 5 session: dial, authenticate (Body Auth
 // v1), advertise capabilities, then serve executions until the connection
-// drops. Authentication rejection by a reachable Core is surfaced as
-// *PermanentError; every other failure — dial failure (Core unavailable), a
-// post-authentication transport hiccup, or an authenticated session dropping —
-// is transient and retried by RunCore5Recovery.
+// drops. Authentication rejection is surfaced as *PermanentError. Other
+// transport failures, including handshake timeouts, are retried by recovery.
 func connectOnceCore5(ctx context.Context, cfg Core5RecoveryConfig) error {
-	sess, err := DialCore5(cfg.URL, cfg.Creds, cfg.Adapter)
+	sess, sessionID, err := authenticateCore5(ctx, cfg.URL, cfg.Creds, cfg.Adapter)
 	if err != nil {
-		// Dial failed: Core is unreachable or the wire request was refused.
-		// Transient — retry with backoff until Core comes back.
 		return err
 	}
-	// The session is always closed before RunCore5Recovery dials a replacement, so
-	// old connections never linger and at most one session is ever active.
 	defer func() { _ = sess.Close() }()
-
-	sessionID, err := sess.Authenticate(ctx)
-	if err != nil {
-		// We connected to Core but the handshake was rejected or abandoned:
-		// retrying the same identity cannot fix it, so fail closed.
-		return &PermanentError{Op: "authenticate", Err: err}
-	}
 	if cfg.OnAuthenticated != nil {
 		cfg.OnAuthenticated(sessionID)
 	}

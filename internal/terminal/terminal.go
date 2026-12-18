@@ -12,6 +12,7 @@ package terminal
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 )
@@ -57,35 +58,103 @@ const (
 	EndCancelled = "cancelled"
 )
 
+// ErrQueueFull indicates that dispatch stopped with unsent input.
+var ErrQueueFull = errors.New("terminal: reconnect queue full; discarding unsent input")
+
 // Run drives the interactive loop until clean EOF or ctx cancellation
 // (Ctrl-C / SIGINT). It reads each line, applies the reflex, and writes the
 // result. On EOF it returns EndEOF; on context cancellation EndCancelled.
 // Durable Body state is never touched here, so a run cannot corrupt it.
 func (t *Terminal) Run(ctx context.Context) (*Result, error) {
+	return t.RunWithWakeup(ctx, nil, nil)
+}
+
+// RunWithWakeup also handles a changing wakeup signal. state receives whether
+// any lines await dispatch and returns the signal and whether dispatch is ready.
+// While paused, the loop still reads stdin so EOF can abandon unsent lines.
+// Both callbacks run on the line handler's goroutine; onWakeup must replace or
+// clear a handled signal.
+func (t *Terminal) RunWithWakeup(ctx context.Context, state func(hasInput bool) (signal <-chan struct{}, ready bool), onWakeup func() error) (*Result, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	// Lines are read in a goroutine so that a blocked read on stdin does not
 	// prevent clean shutdown on Ctrl-C. A size-1 channel plus the ctx select
 	// means cancellation returns even while a read is pending.
 	lines := make(chan lineResult, 1)
 
-	go t.readLoop(lines)
+	go t.readLoop(ctx, lines)
 
 	res := &Result{}
+	// Keep draining paused input for EOF, but don't buffer an unlimited stream
+	// from a pipe if the consumer never becomes ready.
+	const maxQueuedLines = 64
+	var queue []string
+	accept := func(lr lineResult) (bool, error) {
+		if lr.err == io.EOF {
+			res.EndedBy = EndEOF
+			return true, nil
+		}
+		if lr.err != nil {
+			return true, lr.err
+		}
+		res.LinesIn++
+		if len(queue) == maxQueuedLines {
+			return true, ErrQueueFull
+		}
+		queue = append(queue, lr.line)
+		return false, nil
+	}
 	for {
+		if ctx.Err() != nil {
+			res.EndedBy = EndCancelled
+			return res, nil
+		}
+		var signal <-chan struct{}
+		ready := true
+		if state != nil {
+			signal, ready = state(len(queue) != 0)
+		}
+		if ready && len(queue) != 0 {
+			// Handle a known disconnect before dispatching a line.
+			select {
+			case <-signal:
+				if err := onWakeup(); err != nil {
+					return res, err
+				}
+				continue
+			default:
+			}
+			line := queue[0]
+			n := res.LinesIn - len(queue) + 1
+			queue[0] = ""
+			queue = queue[1:]
+			if _, err := fmt.Fprintln(t.out, t.fn(line, n)); err != nil {
+				return res, err
+			}
+			continue
+		}
 		select {
+		case <-signal:
+			// EOF already buffered while paused takes precedence over resume.
+			// If we read another line instead, loop and probe again.
+			if !ready {
+				select {
+				case lr := <-lines:
+					if stop, err := accept(lr); stop {
+						return res, err
+					}
+					continue
+				default:
+				}
+			}
+			if err := onWakeup(); err != nil {
+				return res, err
+			}
 		case <-ctx.Done():
 			res.EndedBy = EndCancelled
 			return res, nil
 		case lr := <-lines:
-			switch {
-			case lr.err == io.EOF:
-				res.EndedBy = EndEOF
-				return res, nil
-			case lr.err != nil:
-				return res, lr.err
-			}
-			res.LinesIn++
-			reply := t.fn(lr.line, res.LinesIn)
-			if _, err := fmt.Fprintln(t.out, reply); err != nil {
+			if stop, err := accept(lr); stop {
 				return res, err
 			}
 		}
@@ -99,20 +168,32 @@ type lineResult struct {
 }
 
 // readLoop reads lines and sends them to ch until EOF or error.
-func (t *Terminal) readLoop(ch chan<- lineResult) {
-	for {
+func (t *Terminal) readLoop(ctx context.Context, ch chan<- lineResult) {
+	send := func(result lineResult) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case ch <- result:
+			return true
+		}
+	}
+	for ctx.Err() == nil {
 		line, err := t.in.ReadString('\n')
 		if err != nil {
 			// Deliver a final partial line (e.g. "hello" without trailing
 			// newline) before signalling EOF. The partial has no trailing
 			// newline, so it must not go through trimNewline.
 			if len(line) > 0 && err == io.EOF {
-				ch <- lineResult{line: stripCR(line)}
+				if !send(lineResult{line: stripCR(line)}) {
+					return
+				}
 			}
-			ch <- lineResult{err: err}
+			send(lineResult{err: err})
 			return
 		}
-		ch <- lineResult{line: trimNewline(line)}
+		if !send(lineResult{line: trimNewline(line)}) {
+			return
+		}
 	}
 }
 

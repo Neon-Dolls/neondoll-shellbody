@@ -53,10 +53,14 @@ const core5WriteTimeout = 10 * time.Second
 // DialCore5 connects to Core's /ws endpoint. Authentication is not started
 // until Authenticate is called.
 func DialCore5(url string, creds Core5Credentials, adapter *execution.Core5Adapter) (*Core5Session, error) {
+	return dialCore5(context.Background(), url, creds, adapter)
+}
+
+func dialCore5(ctx context.Context, url string, creds Core5Credentials, adapter *execution.Core5Adapter) (*Core5Session, error) {
 	if len(creds.CorePublicKey) == 0 {
 		return nil, fmt.Errorf("body: Core public key is required for authentication")
 	}
-	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
+	conn, err := dialWebSocket(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("body: dial %s: %w", url, err)
 	}
@@ -86,25 +90,42 @@ func (s *Core5Session) Authenticate(ctx context.Context) (string, error) {
 	}
 
 	// Read the challenge frame from Core
-	challengeData, err := s.readFrame()
+	challengeData, err := s.readAuthFrame("challenge")
 	if err != nil {
-		return "", fmt.Errorf("body: read challenge: %w", err)
+		return "", err
 	}
 
 	var challenge auth.Challenge
 	if err := json.Unmarshal(challengeData, &challenge); err != nil {
-		return "", fmt.Errorf("body: unmarshal challenge: %w", err)
+		return "", rejectCore5Authentication("body: unmarshal challenge: %w", err)
 	}
 
 	// Verify Core's signature on the challenge
 	if err := auth.VerifyChallenge(s.corePublicKey, challenge); err != nil {
-		return "", fmt.Errorf("body: invalid challenge signature: %w", err)
+		return "", rejectCore5Authentication("body: invalid challenge: %w", err)
+	}
+	// A signed challenge is only valid for the hello on this connection.
+	switch {
+	case challenge.Type != auth.TypeChallenge:
+		return "", rejectCore5Authentication("body: invalid challenge type %q", challenge.Type)
+	case challenge.Version != hello.Version:
+		return "", rejectCore5Authentication("body: invalid challenge version %d", challenge.Version)
+	case challenge.BodyID != hello.BodyID:
+		return "", rejectCore5Authentication("body: challenge body_id does not match hello")
+	case challenge.CoreID == "" || (s.coreID != "" && challenge.CoreID != s.coreID):
+		return "", rejectCore5Authentication("body: invalid challenge core_id")
+	case challenge.BodyNonce != hello.BodyNonce:
+		return "", rejectCore5Authentication("body: challenge body_nonce does not match hello")
+	case challenge.SessionID == "":
+		return "", rejectCore5Authentication("body: missing challenge session_id")
+	case challenge.Algorithm != auth.AlgorithmEd25519:
+		return "", rejectCore5Authentication("body: invalid challenge algorithm %q", challenge.Algorithm)
 	}
 
 	// Send the proof frame
 	proof := auth.BuildProof(challenge, s.coreID)
 	if err := auth.SignProof(s.privateKey, proof); err != nil {
-		return "", fmt.Errorf("body: sign proof: %w", err)
+		return "", rejectCore5Authentication("body: sign proof: %w", err)
 	}
 
 	if err := s.writeFrame(ctx, proof); err != nil {
@@ -112,26 +133,55 @@ func (s *Core5Session) Authenticate(ctx context.Context) (string, error) {
 	}
 
 	// Read the accept frame
-	acceptData, err := s.readFrame()
+	acceptData, err := s.readAuthFrame("accept")
 	if err != nil {
-		return "", fmt.Errorf("body: read accept: %w", err)
+		return "", err
 	}
 
 	var accept auth.Accept
 	if err := json.Unmarshal(acceptData, &accept); err != nil {
-		return "", fmt.Errorf("body: unmarshal accept: %w", err)
+		return "", rejectCore5Authentication("body: unmarshal accept: %w", err)
 	}
 
 	// Verify Core's signature on the accept
 	if err := auth.VerifyAccept(s.corePublicKey, accept); err != nil {
-		return "", fmt.Errorf("body: invalid accept: %w", err)
+		return "", rejectCore5Authentication("body: invalid accept: %w", err)
 	}
 
-	if accept.Status != auth.StatusAuthenticated {
-		return "", fmt.Errorf("body: authentication failed: %s", accept.Status)
+	// Accept does not carry nonces; its signed identifiers must match the proof.
+	switch {
+	case accept.Type != auth.TypeAccept:
+		return "", rejectCore5Authentication("body: invalid accept type %q", accept.Type)
+	case accept.Version != proof.Version:
+		return "", rejectCore5Authentication("body: invalid accept version %d", accept.Version)
+	case accept.BodyID != proof.BodyID:
+		return "", rejectCore5Authentication("body: accept body_id does not match proof")
+	case accept.CoreID != proof.CoreID:
+		return "", rejectCore5Authentication("body: accept core_id does not match proof")
+	case accept.SessionID != proof.SessionID:
+		return "", rejectCore5Authentication("body: accept session_id does not match proof")
 	}
 
 	return accept.SessionID, nil
+}
+
+func rejectCore5Authentication(format string, args ...any) error {
+	return &PermanentError{Op: "authenticate", Err: fmt.Errorf(format, args...)}
+}
+
+func (s *Core5Session) readAuthFrame(stage string) ([]byte, error) {
+	data, err := s.readFrame()
+	if err == nil {
+		return data, nil
+	}
+	// Core v1 rejects a hello/proof by closing TCP without a WebSocket close
+	// frame. Gorilla reports this as synthetic 1006. A bare EOF is therefore
+	// ambiguous; preserve fail-closed behavior until Core signals rejection
+	// explicitly. Resets, timeouts, and going-away/restart closes are retryable.
+	if websocket.IsCloseError(err, websocket.CloseAbnormalClosure, websocket.ClosePolicyViolation) {
+		return nil, rejectCore5Authentication("body: read %s: %w", stage, err)
+	}
+	return nil, fmt.Errorf("body: read %s: %w", stage, err)
 }
 
 // AdvertiseCapabilities sends the body.capabilities advertisement to Core.
@@ -151,6 +201,10 @@ func (s *Core5Session) AdvertiseCapabilities(ctx context.Context, caps []core5.C
 // Serve handles messages until the session closes, then joins all execution
 // workers before recovery can dial a replacement.
 func (s *Core5Session) Serve(ctx context.Context) error {
+	return s.serve(ctx, nil)
+}
+
+func (s *Core5Session) serve(ctx context.Context, route func(string, []byte) error) error {
 	stop := context.AfterFunc(ctx, s.beginShutdown)
 	defer func() {
 		stop()
@@ -159,7 +213,7 @@ func (s *Core5Session) Serve(ctx context.Context) error {
 	for ctx.Err() == nil {
 		data, err := s.readFrame()
 		if err == nil {
-			err = s.handleMessage(ctx, data)
+			err = s.handleMessage(ctx, data, route)
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -171,7 +225,7 @@ func (s *Core5Session) Serve(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s *Core5Session) handleMessage(ctx context.Context, data []byte) error {
+func (s *Core5Session) handleMessage(ctx context.Context, data []byte, route func(string, []byte) error) error {
 	var envelope core5.Envelope
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return fmt.Errorf("unmarshal envelope: %w", err)
@@ -181,6 +235,9 @@ func (s *Core5Session) handleMessage(ctx context.Context, data []byte) error {
 	case core5.TypeExecutionRequest:
 		return s.handleExecutionRequest(ctx, data)
 	default:
+		if route != nil {
+			return route(string(envelope.Type), data)
+		}
 		// Ignore unknown message types
 		return nil
 	}
