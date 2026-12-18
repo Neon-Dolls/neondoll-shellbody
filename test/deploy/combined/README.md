@@ -38,3 +38,20 @@ the original durable conversation SID and completes a fresh chat turn and
 correlated remote execution. The harness checks for replay in the wire trace
 and the append-only child start marker for 500 ms after fresh success, and
 checks the durable session closes on terminal EOF.
+
+The daemon scenario starts a foreground daemon using the same enrollment and
+Core interfaces as the flagged scenario. Separate no-argument clients attach
+over the local socket; EOF detaches instead of closing the session. It verifies
+Core-authorized execution while detached, the original Body and SID on
+reattach, and a fresh authenticated connection after a detached WebSocket
+drop. The original SID can still chat, and Core can still dispatch execution.
+
+To run both scenarios with a race-instrumented Shell Body and harness, use the
+same Core binaries and replace the final build and test commands with:
+
+```sh
+go build -race -o "$bin/neondoll-shellbody-race" ./cmd/neondoll-shellbody
+NEONDOLLD="$bin/neondolld" NEONDOLLCTL="$bin/neondollctl" \
+  NEONDOLL_SHELLBODY="$bin/neondoll-shellbody-race" \
+  go test -race -v -tags=integration -count=3 ./test/deploy/combined
+```
