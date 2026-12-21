@@ -83,6 +83,14 @@ Core reconnects, not across a **daemon process restart**. On Core disconnect the
 daemon cancels and joins in-flight execution per the combined mode, then
 reauthenticates and reselects the same session; interrupted requests are not
 replayed. Core remains the authority for conversation validity and execution.
+If Core refuses to resume the saved conversation, run `neondoll-shellbody`
+with no arguments. The attachment stays open and shows the refusal and a
+`/new` hint. Type `/new` and press Enter, then wait for the new Session ID
+before sending messages. This does not restart the daemon, reauthenticate,
+or interrupt authorized execution. The daemon never replaces the conversation
+automatically. If Core does not confirm a create, the daemon blocks another
+attempt rather than risk creating a duplicate.
+
 Use one daemon per enrolled identity; don't use the same state concurrently
 with the direct flagged modes.
 

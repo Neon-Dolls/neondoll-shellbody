@@ -118,7 +118,7 @@ func enrollFixture(t *testing.T, bodyBin, label string) (scenario, string) {
 func awaitAuth(t *testing.T, s scenario, previous int) frame {
 	t.Helper()
 	auth := s.proxy.awaitFrame(t, "authentication and stable Body ID", func(f frame) bool {
-		return f.socket != previous && f.fromCore && f.Type == "body.auth.accept"
+		return f.socket > previous && f.fromCore && f.Type == "body.auth.accept"
 	})
 	if auth.BodyID != s.bodyID || auth.SessionID == "" {
 		t.Fatalf("wrong authentication identity: %+v; want Body %q", auth, s.bodyID)

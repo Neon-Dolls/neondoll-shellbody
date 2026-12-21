@@ -45,6 +45,12 @@ over the local socket; EOF detaches instead of closing the session. It verifies
 Core-authorized execution while detached, the original Body and SID on
 reattach, and a fresh authenticated connection after a detached WebSocket
 drop. The original SID can still chat, and Core can still dispatch execution.
+The test then closes the saved conversation in the isolated fixture database
+and cuts the link again, requiring a real `session_unavailable` refusal from
+pinned Core. The no-argument client stays attached and offers `/new`. The test
+checks that nothing is created implicitly, that `/new` creates exactly one
+different durable SID on the current authenticated socket, and that authorized
+execution succeeds while chat is blocked and again after a fresh chat reply.
 
 To run both scenarios with a race-instrumented Shell Body and harness, use the
 same Core binaries and replace the final build and test commands with:

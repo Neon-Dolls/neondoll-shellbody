@@ -107,6 +107,8 @@ func TestDaemonLocalChatDetachesAndResumes(t *testing.T) {
 	s.assertFixtureSuccess(t, resume.socket, "daemon-recovered")
 	assertDaemonConversation(t, s, 2)
 
+	// Exercise explicit recovery after real Core refuses a later resume.
+	fourth, input, resume = recoverRefusedDaemonChat(t, &s, bodyBin, socket, fourth, input, resume)
 	sendLine(t, input, "/close")
 	closing := s.proxy.awaitFrame(t, "explicit /close on replacement WebSocket", func(f frame) bool {
 		return f.socket == resume.socket && !f.fromCore && f.Type == "session.close"
@@ -114,7 +116,7 @@ func TestDaemonLocalChatDetachesAndResumes(t *testing.T) {
 	if got := acceptedSession(t, s.proxy, closing, "closed"); got != s.sid {
 		t.Fatalf("explicit /close closed SID %q, want %q", got, s.sid)
 	}
-	assertDurableSession(t, s.db, s.bodyID, s.sid, "closed")
+	assertDurableSessionCount(t, s.db, s.bodyID, s.sid, "closed", 2)
 	if err := awaitAttachmentExit(t, fourth, "explicit /close"); err != nil || !strings.Contains(fourth.log(), "closed conversation "+s.sid) {
 		t.Fatalf("terminal did not confirm close: %v; %s", err, fourth.log())
 	}
@@ -127,8 +129,8 @@ func TestDaemonLocalChatDetachesAndResumes(t *testing.T) {
 	if _, err := os.Lstat(socket); !os.IsNotExist(err) {
 		t.Fatalf("daemon did not remove its socket: %v", err)
 	}
-	t.Logf("daemon PID %d kept Body %s and SID %s through detach and transport reconnect (%s → %s); detached and recovered execution passed; /close confirmed",
-		s.shell.cmd.Process.Pid, s.bodyID, s.sid, s.auth.SessionID, resume.SessionID)
+	t.Logf("daemon PID %d kept Body %s through detach and reconnect; detached and recovered execution passed; /close confirmed for replacement SID %s",
+		s.shell.cmd.Process.Pid, s.bodyID, s.sid)
 }
 
 func assertAttachmentIdentity(t *testing.T, terminal *process, s scenario) {

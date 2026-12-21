@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -56,6 +58,7 @@ func serveLocalTerminal(daemonCtx context.Context, conn net.Conn, bodyID string,
 		defer close(readerDone)
 		defer cancel() // EOF, socket loss, invalid input or overflow only detach
 		scanner := bufio.NewScanner(conn)
+		scanner.Split(scanCompleteChatLine)
 		for scanner.Scan() {
 			select {
 			case lines <- scanner.Text():
@@ -92,15 +95,22 @@ func serveLocalTerminal(daemonCtx context.Context, conn net.Conn, bodyID string,
 			return interaction.ChatResponse{}, false
 		}
 	}
+	attached := func(sid string) bool {
+		return write(fmt.Sprintf("attached (body_id=%s session=%s); Ctrl-D / Ctrl-C to detach, /close to close", bodyID, sid))
+	}
 	result, ok := call(interaction.ChatAttach, "")
 	if !ok {
 		return
 	}
 	if result.Err != nil {
-		write(fmt.Sprintf("chat unavailable: %v", result.Err))
-		return
-	}
-	if !write(fmt.Sprintf("attached (body_id=%s session=%s); Ctrl-D / Ctrl-C to detach, /close to close", bodyID, result.SessionID)) {
+		if !errors.Is(result.Err, interaction.ErrResumeUnavailable) {
+			write(fmt.Sprintf("chat unavailable: %v", result.Err))
+			return
+		}
+		if !write(fmt.Sprintf("chat unavailable: %v; type /new and press Enter to start a fresh conversation, or Ctrl-D / Ctrl-C to detach", result.Err)) {
+			return
+		}
+	} else if !attached(result.SessionID) {
 		return
 	}
 	for {
@@ -108,6 +118,20 @@ func serveLocalTerminal(daemonCtx context.Context, conn net.Conn, bodyID string,
 		case <-ctx.Done():
 			return
 		case line := <-lines:
+			if line == "/new" {
+				result, ok := call(interaction.ChatNew, "")
+				if !ok {
+					return
+				}
+				if result.Err != nil {
+					if !write(fmt.Sprintf("chat: %v", result.Err)) {
+						return
+					}
+				} else if !attached(result.SessionID) {
+					return
+				}
+				continue
+			}
 			if line == "/close" {
 				result, ok := call(interaction.ChatClose, "")
 				if !ok {
@@ -134,4 +158,12 @@ func serveLocalTerminal(daemonCtx context.Context, conn net.Conn, bodyID string,
 			}
 		}
 	}
+}
+
+// EOF detaches, so an unterminated command must not mutate a conversation.
+func scanCompleteChatLine(data []byte, atEOF bool) (int, []byte, error) {
+	if atEOF && bytes.IndexByte(data, '\n') < 0 {
+		return 0, nil, nil
+	}
+	return bufio.ScanLines(data, atEOF)
 }
