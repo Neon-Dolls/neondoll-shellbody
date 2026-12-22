@@ -119,8 +119,8 @@ func (f *Core5Frames) readError() error {
 // Done closes after socket shutdown and all execution workers have joined.
 func (f *Core5Frames) Done() <-chan struct{} { return f.done }
 
-// IdleFrames lets a sole conversation consumer discard unsolicited or late
-// frames when it has no outstanding request. Do not consume it alongside Read.
+// IdleFrames lets the sole conversation consumer process or discard frames
+// when it isn't waiting in Read. Do not consume it alongside Read.
 func (f *Core5Frames) IdleFrames() <-chan []byte { return f.inbox }
 
 func (f *Core5Frames) Close() error {

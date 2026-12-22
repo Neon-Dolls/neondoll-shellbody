@@ -137,7 +137,7 @@ func TestAttachUnavailableHintsHowToStartDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := Attach(context.Background(), path, strings.NewReader(""), io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "neondoll-shellbody daemon --core-url ws://host:port/ws") {
+	if err == nil || !strings.Contains(err.Error(), "neondoll-shellbody daemon --core-url wss://core.example.com/ws") {
 		t.Fatalf("missing daemon start hint: %v", err)
 	}
 }

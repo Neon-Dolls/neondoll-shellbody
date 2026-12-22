@@ -13,9 +13,11 @@ import (
 	"github.com/Neon-Dolls/neondoll-shellbody/internal/interaction"
 )
 
+const attachmentHandoffWindow = 250 * time.Millisecond
+
 // serveLocalChat limits input ownership to one terminal at a time. Socket
 // lifetime is independent of the Core link and its execution workers.
-func serveLocalChat(ctx context.Context, listener *net.UnixListener, bodyID string, requests chan<- interaction.ChatRequest) error {
+func serveLocalChat(ctx context.Context, listener net.Listener, bodyID string, requests chan<- interaction.ChatRequest) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
@@ -23,7 +25,7 @@ func serveLocalChat(ctx context.Context, listener *net.UnixListener, bodyID stri
 	defer func() { cancel(); clients.Wait() }()
 	active := make(chan struct{}, 1)
 	for {
-		conn, err := listener.AcceptUnix()
+		conn, err := listener.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -32,26 +34,38 @@ func serveLocalChat(ctx context.Context, listener *net.UnixListener, bodyID stri
 		}
 		select {
 		case active <- struct{}{}:
-			clients.Go(func() {
-				defer conn.Close()
-				defer func() { <-active }()
-				serveLocalTerminal(ctx, conn, bodyID, requests)
-			})
 		default:
-			// Bound time spent serving a rejected client so it cannot block admission.
-			_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			_, _ = fmt.Fprintln(conn, "another terminal is attached; detach it before retrying")
-			_ = conn.Close()
+			// A new dial can arrive before the old terminal's EOF reaches its
+			// reader. Let one contender wait for the actual release, without
+			// forwarding its input or evicting a still-connected owner.
+			timer := time.NewTimer(attachmentHandoffWindow)
+			select {
+			case active <- struct{}{}:
+				timer.Stop()
+			case <-ctx.Done():
+				timer.Stop()
+				_ = conn.Close()
+				return nil
+			case <-timer.C:
+				_ = conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+				_, _ = fmt.Fprintln(conn, "another terminal is attached; detach it before retrying")
+				_ = conn.Close()
+				continue
+			}
 		}
+		clients.Go(func() {
+			defer func() { <-active }()
+			serveLocalTerminal(ctx, conn, bodyID, requests)
+		})
 	}
 }
 
 func serveLocalTerminal(daemonCtx context.Context, conn net.Conn, bodyID string, requests chan<- interaction.ChatRequest) {
 	ctx, cancel := context.WithCancel(daemonCtx)
 	readerDone := make(chan struct{})
-	defer func() { cancel(); _ = conn.SetReadDeadline(time.Now()); <-readerDone }()
-	stop := context.AfterFunc(daemonCtx, func() { _ = conn.Close() })
-	defer stop()
+	// Canceling on peer EOF also interrupts any blocked output to that peer.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer func() { stop(); cancel(); _ = conn.Close(); <-readerDone }()
 
 	lines := make(chan string, 16)
 	go func() {

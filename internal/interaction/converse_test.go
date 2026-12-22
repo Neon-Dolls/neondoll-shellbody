@@ -84,7 +84,7 @@ func (s *scripted) session() Session {
 			case "session.close":
 				var cr core5.SessionRequest
 				_ = json.Unmarshal(frame, &cr)
-				s.responses <- okResult(cr.ID, "sess-1")
+				s.responses <- closeResult(cr.ID, cr.Payload.SessionID)
 			case "session.select":
 				var sel core5.SessionRequest
 				_ = json.Unmarshal(frame, &sel)

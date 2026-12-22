@@ -70,13 +70,20 @@ daemon with the same enrolled state directory and Core's WebSocket URL:
 neondoll-shellbody daemon --state-dir ./state --core-url ws://127.0.0.1:8080/ws
 ```
 
+For a remote Core, use `--core-url wss://core.example.com/ws` with a trusted
+TLS certificate. Plaintext `ws://` is accepted only for loopback endpoints
+such as `localhost`, `127.0.0.1`, or `[::1]`; remote plaintext URLs are rejected
+before the daemon connects.
+
 In another terminal as the same OS user, run **`neondoll-shellbody` with no
 arguments**. This attaches to the local daemon and opens a Core conversation,
 or resumes the one the daemon already holds. It does not read enrollment state
 or connect to Core. Type a line and press Enter. Ctrl-D, Ctrl-C, or closing the
 terminal only detaches; Core-authorized work continues. Type `/close` on its
 own line and wait for confirmation to close the conversation explicitly. The
-next attach then opens a new session. Only one terminal can attach at a time.
+next attach then opens a new session. Only one terminal can attach at a time;
+an immediate reattach waits briefly for the departing terminal to release
+its slot and cannot evict a still-connected terminal.
 
 The daemon holds the conversation ID in memory across terminal detach and
 Core reconnects, not across a **daemon process restart**. On Core disconnect the
@@ -87,9 +94,12 @@ If Core refuses to resume the saved conversation, run `neondoll-shellbody`
 with no arguments. The attachment stays open and shows the refusal and a
 `/new` hint. Type `/new` and press Enter, then wait for the new Session ID
 before sending messages. This does not restart the daemon, reauthenticate,
-or interrupt authorized execution. The daemon never replaces the conversation
-automatically. If Core does not confirm a create, the daemon blocks another
-attempt rather than risk creating a duplicate.
+or interrupt authorized execution. The daemon never replaces a refused
+conversation automatically. If a create or `/close` times out, the daemon
+keeps it pending and never retries it, even across a reconnect. It applies a
+matching late reply if one arrives: the next attach uses the created session,
+or can open a new one if the close succeeded. Until the outcome is known,
+chat reports it as unconfirmed rather than risking a duplicate operation.
 
 Use one daemon per enrolled identity; don't use the same state concurrently
 with the direct flagged modes.

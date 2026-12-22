@@ -109,6 +109,7 @@ func TestDaemonChatOnlyOffersReplacementOnSessionUnavailable(t *testing.T) {
 			live := Session{
 				Write: func(_ context.Context, v any) error { id = v.(core5.SessionRequest).ID; return nil },
 				Read:  func(context.Context) ([]byte, error) { return tc.result(id), nil },
+				Close: func() error { return nil },
 			}
 			reqs := make(chan ChatRequest)
 			close(reqs)

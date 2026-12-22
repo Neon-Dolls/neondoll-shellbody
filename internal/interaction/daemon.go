@@ -57,8 +57,6 @@ func ServeDaemonChat(ctx context.Context, dial Dialer, doll string, requests <-c
 			}
 		} else {
 			stop, ready := c.serveLink(ctx, live, doll, requests)
-			// This joins the Core5 execution workers before a replacement can dial.
-			_ = live.Close()
 			if stop {
 				return nil
 			}
@@ -77,10 +75,21 @@ func ServeDaemonChat(ctx context.Context, dial Dialer, doll string, requests <-c
 type daemonChat struct {
 	sid     string
 	blocked error
+	pending *daemonMutation
+}
+
+// The local wait can end before Core's mutation does. Keep the correlation
+// and target until a definitive result, without replaying the request.
+type daemonMutation struct {
+	request core5.SessionRequest
+	err     error
 }
 
 func (c *daemonChat) serveLink(ctx context.Context, live Session, doll string, requests <-chan ChatRequest) (stop, ready bool) {
-	if c.sid != "" && c.blocked == nil {
+	defer c.finishLink(live)
+	// While a mutation is unresolved, even a select refusal must not enable
+	// /new: a pending close might be why the saved SID is unavailable.
+	if c.sid != "" && c.blocked == nil && c.pending == nil {
 		opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		sid, err := SelectSession(opCtx, live, "sc_"+uuid.NewString(), c.sid)
 		cancel()
@@ -113,8 +122,12 @@ func (c *daemonChat) serveLink(ctx context.Context, live Session, doll string, r
 			return true, true
 		case <-live.Done:
 			return false, true
-		case <-live.IdleFrames:
-			// No in-flight request: no valid correlated response to deliver.
+		case frame, ok := <-live.IdleFrames:
+			if ok {
+				c.acceptMutationResult(frame)
+			} else {
+				live.IdleFrames = nil
+			}
 		case req, ok := <-requests:
 			if !ok {
 				return true, true
@@ -128,7 +141,28 @@ func (c *daemonChat) serveLink(ctx context.Context, live Session, doll string, r
 	}
 }
 
+func (c *daemonChat) finishLink(live Session) {
+	// Join the Core5 workers before dialing a replacement. A definitive
+	// result already queued by the old reader survives disconnect, even if
+	// the Done signal beat it to the daemon's select.
+	_ = live.Close()
+	for c.pending != nil {
+		select {
+		case frame, ok := <-live.IdleFrames:
+			if !ok {
+				return
+			}
+			c.acceptMutationResult(frame)
+		default:
+			return
+		}
+	}
+}
+
 func (c *daemonChat) handle(ctx context.Context, live Session, doll string, req ChatRequest) (ChatResponse, bool) {
+	if c.pending != nil {
+		return ChatResponse{Err: c.pending.err}, false
+	}
 	if req.Operation == ChatNew && c.blocked == nil {
 		return ChatResponse{Err: errors.New("/new is only available when Core refuses to resume a conversation")}, false
 	}
@@ -146,7 +180,7 @@ func (c *daemonChat) handle(ctx context.Context, live Session, doll string, req 
 		if req.Operation == ChatAttach && c.sid != "" {
 			return ChatResponse{SessionID: c.sid}, false
 		}
-		return c.open(opCtx, live)
+		return c.mutate(opCtx, live, core5.TypeCreate, "")
 	case ChatSend:
 		if c.sid == "" {
 			return ChatResponse{Err: errors.New("no open conversation")}, false
@@ -157,34 +191,71 @@ func (c *daemonChat) handle(ctx context.Context, live Session, doll string, req 
 		if c.sid == "" {
 			return ChatResponse{Err: errors.New("no open conversation")}, false
 		}
-		if err := CloseSession(opCtx, live, c.sid); err != nil {
-			var rejection *SessionError
-			return ChatResponse{Err: fmt.Errorf("close of conversation %q not confirmed: %w", c.sid, err)},
-				!errors.As(err, &rejection) && !errors.Is(err, context.DeadlineExceeded)
-		}
-		sid := c.sid
-		c.sid = ""
-		return ChatResponse{SessionID: sid}, false
+		return c.mutate(opCtx, live, core5.TypeClose, c.sid)
 	default:
 		return ChatResponse{Err: errors.New("unknown chat operation")}, false
 	}
 }
 
-func (c *daemonChat) open(ctx context.Context, live Session) (ChatResponse, bool) {
-	sid, err := OpenSession(ctx, live, "sc_"+uuid.NewString())
-	if err == nil && (sid == "" || sid == c.sid) {
-		err = fmt.Errorf("Core did not return a fresh session ID: %q", sid)
+func (c *daemonChat) mutate(ctx context.Context, live Session, kind core5.MessageType, target string) (ChatResponse, bool) {
+	request := core5.SessionRequest{
+		Version: core5.SessionControlVersion,
+		Type:    kind,
+		ID:      "sc_" + uuid.NewString(),
+		Payload: core5.SessionRequestPayload{SessionID: target},
 	}
-	if err != nil {
-		var rejection *SessionError
-		if errors.As(err, &rejection) {
-			return ChatResponse{Err: err}, false
+	c.pending = &daemonMutation{request: request}
+	err := live.Write(ctx, request)
+	for err == nil {
+		var frame []byte
+		frame, err = live.Read(ctx)
+		if err == nil {
+			if res, ok := c.acceptMutationResult(frame); ok {
+				return res, false
+			}
 		}
-		// The create might have succeeded. Disarm /new as well as normal
-		// attach so neither a second command nor a reconnect replays it.
-		c.blocked = fmt.Errorf("conversation creation was not confirmed: %w", err)
-		return ChatResponse{Err: c.blocked}, !errors.Is(err, context.DeadlineExceeded)
 	}
-	c.sid, c.blocked = sid, nil
-	return ChatResponse{SessionID: sid}, false
+	if kind == core5.TypeClose {
+		c.pending.err = fmt.Errorf("close of conversation %q not confirmed (request %s): %w", target, request.ID, err)
+	} else {
+		c.pending.err = fmt.Errorf("conversation creation was not confirmed (request %s): %w", request.ID, err)
+	}
+	return ChatResponse{Err: c.pending.err}, !errors.Is(err, context.DeadlineExceeded)
+}
+
+// Both the synchronous wait and the idle loop deliver results here. Only
+// consuming a matching, definitive result releases the mutation guard.
+func (c *daemonChat) acceptMutationResult(frame []byte) (ChatResponse, bool) {
+	if c.pending == nil {
+		return ChatResponse{}, false
+	}
+	req := c.pending.request
+	r := decodeInbound(frame).Result
+	if r == nil || r.Version != req.Version || r.CorrelationID != req.ID || r.Payload.Operation != req.Type {
+		return ChatResponse{}, false
+	}
+	if r.Payload.Status == core5.StatusError && r.Payload.Error != nil {
+		c.pending = nil
+		return ChatResponse{Err: sessionControlError(r.Payload.Error)}, true
+	}
+	if r.Payload.Status != core5.StatusOK || r.Payload.Session == nil || r.Payload.Session.ID == "" {
+		return ChatResponse{}, false
+	}
+	sid := r.Payload.Session.ID
+	switch req.Type {
+	case core5.TypeCreate:
+		if sid == c.sid {
+			return ChatResponse{}, false
+		}
+		c.sid, c.blocked = sid, nil
+	case core5.TypeClose:
+		if sid != req.Payload.SessionID {
+			return ChatResponse{}, false
+		}
+		if c.sid == sid {
+			c.sid = ""
+		}
+	}
+	c.pending = nil
+	return ChatResponse{SessionID: sid}, true
 }

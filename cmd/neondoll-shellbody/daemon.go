@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -45,7 +46,7 @@ func attachLocalChat() error {
 func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("neondoll-shellbody daemon", flag.ContinueOnError)
 	stateDir := fs.String("state-dir", ".neondoll-shellbody", "directory containing the enrolled Body state")
-	wsURL := fs.String("core-url", "", "Core WebSocket URL, e.g. ws://host:port/ws")
+	wsURL := fs.String("core-url", "", "Core WebSocket URL (wss:// required except for loopback)")
 	doll := fs.String("doll", "default", "Doll to address in chat")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -58,7 +59,13 @@ func runDaemon(args []string) error {
 	}
 	endpoint, err := url.Parse(*wsURL)
 	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "ws" && endpoint.Scheme != "wss") || endpoint.User != nil || endpoint.Fragment != "" {
-		return errors.New("daemon requires --core-url with a Core WebSocket URL (e.g. ws://host:port/ws)")
+		return errors.New("daemon requires --core-url with a Core WebSocket URL (e.g. wss://core.example.com/ws)")
+	}
+	if endpoint.Scheme == "ws" && endpoint.Hostname() != "localhost" {
+		ip, err := netip.ParseAddr(endpoint.Hostname())
+		if err != nil || ip.Zone() != "" || !ip.Unmap().IsLoopback() {
+			return errors.New("remote daemon Core endpoints require wss://; ws:// is allowed only for loopback (localhost, 127.0.0.0/8, or [::1])")
+		}
 	}
 	path, err := localchat.SocketPath()
 	if err != nil {

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-
 	"strings"
 	"sync"
 	"syscall"
@@ -34,7 +33,10 @@ func TestDaemonLocalChatDetachesAndResumes(t *testing.T) {
 	})
 	s.auth = awaitAuth(t, s, -1)
 
-	first, input := startDaemonAttachment(t, s.dir, bodyBin, socket, "first")
+	pid := s.shell.cmd.Process.Pid
+	holdingOld := make(chan struct{})
+	oldPath, releaseOld := daemonTestUnixRelay(t, socket, filepath.Join(s.dir, "old.sock"), daemonRelayOptions{holding: holdingOld})
+	first, input := startDaemonAttachment(t, s.dir, bodyBin, oldPath, "first")
 	sendLine(t, input, beforeLine)
 	create := s.proxy.awaitFrame(t, "initial conversation on daemon WebSocket", func(f frame) bool {
 		return f.socket == s.auth.socket && !f.fromCore && f.Type == "session.create"
@@ -45,23 +47,43 @@ func TestDaemonLocalChatDetachesAndResumes(t *testing.T) {
 	terminal.shell = first
 	terminal.assertReply(t, firstChat, beforeReply)
 	assertAttachmentIdentity(t, first, s)
+
+	// A truly concurrent CLI cannot take ownership or send a chat message.
+	contender, contenderInput := startDaemonAttachment(t, s.dir, bodyBin, socket, "contender-while-owned")
+	sendLine(t, contenderInput, "must not reach Core")
+	if err := awaitAttachmentExit(t, contender, "exclusive attachment refusal"); err != nil ||
+		!strings.Contains(contender.log(), "another terminal is attached") {
+		t.Fatalf("live owner was not preserved: %v; %s", err, contender.log())
+	}
+	if n := s.proxy.count(func(f frame) bool { return f.socket == s.auth.socket && !f.fromCore && f.Type == "interaction" }); n != 1 {
+		t.Fatalf("Core saw %d chat requests, want only the original CLI's request", n)
+	}
+
+	nextPath, _ := daemonTestUnixRelay(t, socket, filepath.Join(s.dir, "next.sock"), daemonRelayOptions{connected: releaseOld})
 	if err := input.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := awaitAttachmentExit(t, first, "stdin EOF"); err != nil {
 		t.Fatalf("attachment failed on stdin EOF: %v", err)
 	}
-	assertDaemonConversation(t, s, 1)
-	// There is no terminal process, but the original transport must still
-	// accept and complete a real Core Guard-authorized fixed execution.
-	s.assertFixtureSuccess(t, s.auth.socket, "daemon-detached-eof")
+	select {
+	case <-holdingOld:
+	case <-time.After(checkpointTimeout):
+		t.Fatal("relay did not hold the daemon-side socket after the first CLI exited")
+	}
 
-	second, input := startDaemonAttachment(t, s.dir, bodyBin, socket, "reattach-after-eof")
+	// The first CLI has exited, but its daemon-side socket stays open until
+	// the replacement has dialed the daemon. No sleeps or reconnect attempts.
+	second, input := startDaemonAttachment(t, s.dir, bodyBin, nextPath, "reattach-after-eof")
 	terminal = s
 	terminal.shell, terminal.terminal = second, input
 	s.model.release()
 	terminal.assertReply(t, terminal.sendLine(t, s.auth.socket, interruptedLine), "concurrent-model-turn")
 	assertAttachmentIdentity(t, second, s)
+	assertDaemonConversation(t, s, 1)
+	if got := s.shell.cmd.Process.Pid; got != pid {
+		t.Fatalf("reattach changed daemon PID: got %d, want %d", got, pid)
+	}
 	if err := second.cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatal(err)
 	}
@@ -69,10 +91,13 @@ func TestDaemonLocalChatDetachesAndResumes(t *testing.T) {
 		t.Fatalf("attachment failed on Ctrl-C: %v", err)
 	}
 	assertDaemonConversation(t, s, 1)
+	// With no terminal process, the original transport still completes a
+	// real Core Guard-authorized fixed execution.
+	s.assertFixtureSuccess(t, s.auth.socket, "daemon-detached-interrupt")
 
 	// Drop an established local stream (not the daemon listener), leaving
 	// the client stdin open. Neither client nor daemon can mistake this for EOF on stdin.
-	localRelay, cutLocal := daemonTestUnixRelay(t, socket, filepath.Join(s.dir, "relay.sock"))
+	localRelay, cutLocal := daemonTestUnixRelay(t, socket, filepath.Join(s.dir, "relay.sock"), daemonRelayOptions{})
 	third, input := startDaemonAttachment(t, s.dir, bodyBin, localRelay, "reattach-after-interrupt")
 	terminal.shell, terminal.terminal = third, input
 	terminal.assertReply(t, terminal.sendLine(t, s.auth.socket, afterLine), afterReply)
@@ -203,9 +228,14 @@ func verifyPinnedCore(t *testing.T) {
 	}
 }
 
+type daemonRelayOptions struct {
+	holding   chan<- struct{} // If set, hold the daemon-side socket after local detach.
+	connected func()          // Called once the daemon-side dial has completed.
+}
+
 // daemonTestUnixRelay accepts exactly one client; forwarding bytes unchanged
 // lets the test induce socket loss without depending on the attachment protocol.
-func daemonTestUnixRelay(t *testing.T, upstream, path string) (string, func()) {
+func daemonTestUnixRelay(t *testing.T, upstream, path string, opts daemonRelayOptions) (string, func()) {
 	t.Helper()
 	listener, err := net.Listen("unix", path)
 	if err != nil {
@@ -227,14 +257,21 @@ func daemonTestUnixRelay(t *testing.T, upstream, path string) (string, func()) {
 			_ = client.Close()
 			return
 		}
-		forwardDone := make(chan struct{}, 2)
-		go func() { _, _ = io.Copy(server, client); forwardDone <- struct{}{} }()
-		go func() { _, _ = io.Copy(client, server); forwardDone <- struct{}{} }()
+		if opts.connected != nil {
+			opts.connected()
+		}
+		forwardDone := make(chan bool, 2) // true only for client-side EOF
+		go func() { _, err := io.Copy(server, client); forwardDone <- err == nil }()
+		go func() { _, _ = io.Copy(client, server); forwardDone <- false }()
 		pending := 2
 		select {
 		case <-stop:
-		case <-forwardDone:
+		case clientEOF := <-forwardDone:
 			pending--
+			if opts.holding != nil && clientEOF {
+				close(opts.holding)
+				<-stop
+			}
 		}
 		_ = client.Close()
 		_ = server.Close()

@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const startDaemonHint = "neondoll-shellbody daemon --core-url ws://host:port/ws"
+const startDaemonHint = "neondoll-shellbody daemon --core-url wss://core.example.com/ws"
 
 // Attach verifies the owner-only socket path, then copies terminal bytes to
 // the daemon and daemon text to out unchanged.
