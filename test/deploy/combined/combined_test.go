@@ -26,10 +26,34 @@ import (
 const checkpointTimeout = 12 * time.Second
 
 func TestCombinedTerminalExecutionRecovery(t *testing.T) {
+	bodyBin := binary(t, "NEONDOLL_SHELLBODY")
+	s, state := enrollFixture(t, bodyBin, "combined")
+	stdin, terminalIn, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	defer terminalIn.Close()
+	ws := s.proxy.url()
+	s.shell = startProcess(t, filepath.Join(s.dir, "body.log"), stdin, exec.Command(bodyBin,
+		"--converse", ws, "--serve-core5", ws, "--state-dir", state, "--doll", "default"))
+	s.terminal = terminalIn
+	t.Logf("enrolled Body %s; running combined Shell Body PID %d", s.bodyID, s.shell.cmd.Process.Pid)
+	s.auth = awaitAuth(t, s, -1)
+	create := s.proxy.awaitFrame(t, "combined CLI must open a terminal session on the same authenticated socket", func(f frame) bool {
+		return !f.fromCore && f.socket == s.auth.socket && f.Type == "session.create"
+	})
+	s.sid = acceptedSession(t, s.proxy, create, "active")
+	assertDurableSession(t, s.db, s.bodyID, s.sid, "active")
+	t.Logf("initial authenticated session %s; durable conversation %s", s.auth.SessionID, s.sid)
+	s.run(t)
+}
+
+func enrollFixture(t *testing.T, bodyBin, label string) (scenario, string) {
+	t.Helper()
 	daemonBin := binary(t, "NEONDOLLD")
 	ctlBin := binary(t, "NEONDOLLCTL")
-	bodyBin := binary(t, "NEONDOLL_SHELLBODY")
-	dir, err := os.MkdirTemp("", "combined.")
+	dir, err := os.MkdirTemp("", label+".")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +91,6 @@ func TestCombinedTerminalExecutionRecovery(t *testing.T) {
 		cmd.Env = append(os.Environ(), "NEONDOLL_ACCEPTANCE_SOCKET="+guard)
 		return cmd
 	}())
-	const dollID = "default" // Core uses the configured profile as its production Doll ID.
 	await(t, "Core readiness and owner-local acceptance Guard", func() bool {
 		core.assertRunning(t)
 		for _, path := range []string{admin, guard} {
@@ -82,39 +105,28 @@ func TestCombinedTerminalExecutionRecovery(t *testing.T) {
 	if err := os.WriteFile(invitation, []byte(invite), 0600); err != nil {
 		t.Fatal(err)
 	}
-	run(t, bodyBin, "--init", "--state-dir", state, "--name", "combined-acceptance")
+	run(t, bodyBin, "--init", "--state-dir", state, "--name", label+"-acceptance")
 	enrollment := run(t, bodyBin, "--enroll", invitation, "--core-url", base, "--state-dir", state)
 	match := regexp.MustCompile(`enrolled body_id=([^\s]+)`).FindStringSubmatch(enrollment)
 	if len(match) != 2 {
 		t.Fatalf("enrollment did not report Body ID: %s", enrollment)
 	}
-	bodyID := match[1]
+	return scenario{core: core, proxy: newWSRelay(t, "ws://"+address+"/ws"), model: model,
+		guard: guard, db: filepath.Join(data, "neondoll.db"), dir: dir, bodyID: match[1]}, state
+}
 
-	proxy := newWSRelay(t, "ws://"+address+"/ws")
-	stdin, terminalIn, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stdin.Close()
-	defer terminalIn.Close()
-	ws := proxy.url()
-	shell := startProcess(t, filepath.Join(dir, "body.log"), stdin, exec.Command(bodyBin,
-		"--converse", ws, "--serve-core5", ws, "--state-dir", state, "--doll", dollID))
-	t.Logf("enrolled Body %s; running combined Shell Body PID %d", bodyID, shell.cmd.Process.Pid)
-	auth := proxy.awaitFrame(t, "initial Body authentication", func(f frame) bool { return f.fromCore && f.Type == "body.auth.accept" })
-	if auth.BodyID != bodyID || auth.SessionID == "" {
-		t.Fatalf("wrong authentication identity: %+v", auth)
-	}
-	proxy.awaitFrame(t, "initial capability advertisement on authenticated socket", func(f frame) bool {
-		return !f.fromCore && f.socket == auth.socket && f.Type == "body.capabilities" && f.BodyID == bodyID
+func awaitAuth(t *testing.T, s scenario, previous int) frame {
+	t.Helper()
+	auth := s.proxy.awaitFrame(t, "authentication and stable Body ID", func(f frame) bool {
+		return f.socket > previous && f.fromCore && f.Type == "body.auth.accept"
 	})
-	create := proxy.awaitFrame(t, "combined CLI must open a terminal session on the same authenticated socket", func(f frame) bool { return !f.fromCore && f.socket == auth.socket && f.Type == "session.create" })
-	sid := acceptedSession(t, proxy, create, "active")
-	db := filepath.Join(data, "neondoll.db")
-	assertDurableSession(t, db, bodyID, sid, "active")
-	t.Logf("initial authenticated session %s; durable conversation %s", auth.SessionID, sid)
-	scenario{core: core, shell: shell, terminal: terminalIn, proxy: proxy, model: model,
-		guard: guard, db: db, dir: dir, bodyID: bodyID, sid: sid, auth: auth}.run(t)
+	if auth.BodyID != s.bodyID || auth.SessionID == "" {
+		t.Fatalf("wrong authentication identity: %+v; want Body %q", auth, s.bodyID)
+	}
+	s.proxy.awaitFrame(t, "capabilities on authenticated socket", func(f frame) bool {
+		return f.socket == auth.socket && !f.fromCore && f.Type == "body.capabilities" && f.BodyID == s.bodyID
+	})
+	return auth
 }
 
 func binary(t *testing.T, key string) string {

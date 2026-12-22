@@ -102,6 +102,9 @@ type Session struct {
 	Close func() error
 	// Done is optional; a closed channel reports that the transport has stopped.
 	Done <-chan struct{}
+	// IdleFrames is optional and may only be consumed instead of Read, while
+	// no chat request is awaiting a correlated response.
+	IdleFrames <-chan []byte
 }
 
 // Dialer produces a fresh authenticated Core transport for a (re)connect. Each

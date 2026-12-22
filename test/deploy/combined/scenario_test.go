@@ -177,14 +177,19 @@ func acceptedSession(t *testing.T, proxy *wsRelay, request frame, status string)
 
 func assertDurableSession(t *testing.T, path, bodyID, sid, status string) {
 	t.Helper()
+	assertDurableSessionCount(t, path, bodyID, sid, status, 1)
+}
+
+func assertDurableSessionCount(t *testing.T, path, bodyID, sid, status string, count int) {
+	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(2000)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM interaction_sessions`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("expected exactly one durable conversation, got %d (%v)", n, err)
+	if err := db.QueryRow(`SELECT count(*) FROM interaction_sessions`).Scan(&n); err != nil || n != count {
+		t.Fatalf("expected %d durable conversations, got %d (%v)", count, n, err)
 	}
 	var ownerKind, owner, got string
 	if err := db.QueryRow(`SELECT owner_kind, owner_instance_id, status FROM interaction_sessions WHERE session_id = ?`, sid).Scan(&ownerKind, &owner, &got); err != nil || ownerKind != "body" || owner != bodyID || got != status {
@@ -465,8 +470,8 @@ func (p *wsRelay) cut(t *testing.T, socket int) {
 	t.Helper()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.sockets) != 1 || socket != 0 {
-		t.Fatalf("expected one authenticated WebSocket at transport cut; found %d (target %d)", len(p.sockets), socket)
+	if socket < 0 || socket != len(p.sockets)-1 {
+		t.Fatalf("expected to cut the latest WebSocket; opened %d (target %d)", len(p.sockets), socket)
 	}
 	p.sockets[socket].close()
 }

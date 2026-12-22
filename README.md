@@ -61,7 +61,79 @@ reproduce commands, and the one **blocked** step (guard-authorized shell
 execution is unavailable in the released Core; the smallest Core-side follow-up
 is specified there). The harness is opt-in and not part of `go test ./...`.
 
-## Terminal chat and authorized execution on one Core connection
+## Daemon and local chat (Linux)
+
+Enroll the Body with `--enroll-owner` or `--enroll` first. Start the foreground
+daemon with the same enrolled state directory and Core's WebSocket URL:
+
+```sh
+neondoll-shellbody daemon --state-dir ./state --core-url ws://127.0.0.1:8080/ws
+```
+
+For a remote Core, use `--core-url wss://core.example.com/ws` with a trusted
+TLS certificate. Plaintext `ws://` is accepted only for loopback endpoints
+such as `localhost`, `127.0.0.1`, or `[::1]`; remote plaintext URLs are rejected
+before the daemon connects.
+
+In another terminal as the same OS user, run **`neondoll-shellbody` with no
+arguments**. This attaches to the local daemon and opens a Core conversation,
+or resumes the one the daemon already holds. It does not read enrollment state
+or connect to Core. Type a line and press Enter. Ctrl-D, Ctrl-C, or closing the
+terminal only detaches; Core-authorized work continues. Type `/close` on its
+own line and wait for confirmation to close the conversation explicitly. The
+next attach then opens a new session. Only one terminal can attach at a time;
+an immediate reattach waits briefly for the departing terminal to release
+its slot and cannot evict a still-connected terminal.
+
+The daemon holds the conversation ID in memory across terminal detach and
+Core reconnects, not across a **daemon process restart**. On Core disconnect the
+daemon cancels and joins in-flight execution per the combined mode, then
+reauthenticates and reselects the same session; interrupted requests are not
+replayed. Core remains the authority for conversation validity and execution.
+If Core refuses to resume the saved conversation, run `neondoll-shellbody`
+with no arguments. The attachment stays open and shows the refusal and a
+`/new` hint. Type `/new` and press Enter, then wait for the new Session ID
+before sending messages. This does not restart the daemon, reauthenticate,
+or interrupt authorized execution. The daemon never replaces a refused
+conversation automatically. If a create or `/close` times out, the daemon
+keeps it pending and never retries it, even across a reconnect. It applies a
+matching late reply if one arrives: the next attach uses the created session,
+or can open a new one if the close succeeded. Until the outcome is known,
+chat reports it as unconfirmed rather than risking a duplicate operation.
+
+Use one daemon per enrolled identity; don't use the same state concurrently
+with the direct flagged modes.
+
+The Unix socket defaults to `$XDG_RUNTIME_DIR/neondoll-shellbody/chat.sock`,
+or `neondoll-shellbody/run/chat.sock` under the user's config directory when
+`XDG_RUNTIME_DIR` is unset. Set `NEONDOLL_SHELLBODY_SOCKET` to an absolute path
+in a user-owned private directory to override it in both daemon and client.
+The socket is owner-only (`0600`); its containing directory is private (`0700`).
+
+For a systemd user service, put the following in
+`~/.config/systemd/user/neondoll-shellbody.service`, adapting the paths and URL:
+
+```ini
+[Unit]
+Description=NeonDoll Shell Body
+
+[Service]
+Type=simple
+RuntimeDirectory=neondoll-shellbody
+RuntimeDirectoryMode=0700
+Environment=NEONDOLL_SHELLBODY_SOCKET=%t/neondoll-shellbody/chat.sock
+ExecStart=%h/.local/bin/neondoll-shellbody daemon --state-dir %h/.local/share/neondoll-shellbody --core-url ws://127.0.0.1:8080/ws
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload` and
+`systemctl --user enable --now neondoll-shellbody.service`. The service does not
+need a terminal and handles SIGTERM directly. If your shell does not have
+`XDG_RUNTIME_DIR` set, export the matching `NEONDOLL_SHELLBODY_SOCKET` there.
+
+## Direct flagged modes: chat and authorized execution on one Core connection
 
 With the Body already enrolled, use both flags with the same Core WebSocket URL:
 
@@ -93,10 +165,10 @@ go build ./cmd/neondoll-shellbody
 ## Run
 
 ```sh
-# Interactive — creates an identity on first run, then reads/writes a terminal
+# Attach to the local daemon
 neondoll-shellbody
 
-# Point state somewhere explicit
+# Legacy standalone terminal (no Core); state and local echo are unchanged
 neondoll-shellbody --state-dir /var/lib/dolls/athena
 
 # Initialize a fresh state directory with a new Body identity, then exit
