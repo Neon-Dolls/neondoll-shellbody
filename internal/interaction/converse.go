@@ -187,7 +187,7 @@ func SelectSession(ctx context.Context, that Session, requestID, sessionID strin
 		fr := decodeInbound(msg)
 		switch fr.Kind {
 		case "result":
-			if fr.Result.CorrelationID != requestID {
+			if fr.Result.CorrelationID != requestID || fr.Result.Version != req.Version || fr.Result.Payload.Operation != req.Type {
 				continue
 			}
 			if fr.Result.Payload.Status != core5.StatusOK {

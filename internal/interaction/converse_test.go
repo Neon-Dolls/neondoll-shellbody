@@ -77,7 +77,7 @@ func (s *scripted) session() Session {
 				_ = json.Unmarshal(frame, &req)
 				s.createCount++
 				if s.createErr {
-					s.responses <- errorResult(req.ID)
+					s.responses <- errorResult(req.ID, req.Type)
 				} else {
 					s.responses <- okResult(req.ID, "sess-1")
 				}
@@ -91,7 +91,7 @@ func (s *scripted) session() Session {
 				s.selectCount++
 				s.selectedIDs = append(s.selectedIDs, sel.Payload.SessionID)
 				if s.selectErr {
-					s.responses <- errorResult(sel.ID)
+					s.responses <- errorResult(sel.ID, sel.Type)
 				} else {
 					s.responses <- activeResult(sel.ID, sel.Payload.SessionID, s.selectStatus)
 				}
@@ -146,7 +146,7 @@ func okResult(corr, sid string) []byte {
 			Status:    core5.StatusOK,
 			Session: &core5.Session{
 				ID:        sid,
-				Status:    "open",
+				Status:    "active",
 				CreatedAt: time.Now().UTC(),
 				UpdatedAt: time.Now().UTC(),
 			},
@@ -179,14 +179,14 @@ func activeResult(corr, sid, status string) []byte {
 	return b
 }
 
-func errorResult(corr string) []byte {
+func errorResult(corr string, operation core5.MessageType) []byte {
 	resp := core5.SessionResponse{
 		Version:       core5.SessionControlVersion,
 		Type:          core5.TypeResult,
 		ID:            "core-1",
 		CorrelationID: corr,
 		Payload: core5.SessionResponsePayload{
-			Operation: core5.TypeCreate,
+			Operation: operation,
 			Status:    core5.StatusError,
 			Error:     &core5.SessionError{Code: core5.ErrorSessionUnavailable, Message: "no session"},
 		},

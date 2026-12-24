@@ -85,24 +85,36 @@ next attach then opens a new session. Only one terminal can attach at a time;
 an immediate reattach waits briefly for the departing terminal to release
 its slot and cannot evict a still-connected terminal.
 
-The daemon holds the conversation ID in memory across terminal detach and
-Core reconnects, not across a **daemon process restart**. On Core disconnect the
-daemon cancels and joins in-flight execution per the combined mode, then
-reauthenticates and reselects the same session; interrupted requests are not
-replayed. Core remains the authority for conversation validity and execution.
+The daemon saves the last confirmed conversation ID in the enrolled state
+directory (`chat-session.json`, mode `0600`, bound to the enrolled Body and
+Core). After a **daemon process restart** with the same state directory, it
+authenticates and selects that conversation before serving chat. Core retains
+the conversation history and decides whether the session can be resumed. On
+Core disconnect the daemon cancels and joins in-flight execution per the
+combined mode, then reauthenticates and reselects the same session; interrupted
+requests are not replayed.
 If Core refuses to resume the saved conversation, run `neondoll-shellbody`
 with no arguments. The attachment stays open and shows the refusal and a
 `/new` hint. Type `/new` and press Enter, then wait for the new Session ID
 before sending messages. This does not restart the daemon, reauthenticate,
 or interrupt authorized execution. The daemon never replaces a refused
 conversation automatically. If a create or `/close` times out, the daemon
-keeps it pending and never retries it, even across a reconnect. It applies a
-matching late reply if one arrives: the next attach uses the created session,
-or can open a new one if the close succeeded. Until the outcome is known,
-chat reports it as unconfirmed rather than risking a duplicate operation.
+keeps it pending in memory and never retries it, even across a reconnect. A
+matching late confirmation saves the created ID or removes the confirmed
+closed ID just like a timely confirmation. Until the outcome is known, chat
+reports the change as unconfirmed. A daemon process restart uses only the
+last confirmed ID, not an unconfirmed request; if Core closed that ID but the
+daemon never received confirmation, Core will refuse to select it and the
+client will offer `/new`.
 
 Use one daemon per enrolled identity; don't use the same state concurrently
-with the direct flagged modes.
+with the direct flagged modes. The daemon locks its state directory against
+another daemon. The directory must be owned by the daemon user and must not
+be group- or world-writable. If the saved record cannot be read or does not
+match the enrollment, the daemon fails startup rather than silently opening
+a replacement. If writing the record fails after Core confirms a change,
+the daemon reports the error and blocks further chat without stopping
+Core-authorized execution.
 
 The Unix socket defaults to `$XDG_RUNTIME_DIR/neondoll-shellbody/chat.sock`,
 or `neondoll-shellbody/run/chat.sock` under the user's config directory when

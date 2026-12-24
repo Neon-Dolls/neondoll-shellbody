@@ -52,7 +52,16 @@ checks that nothing is created implicitly, that `/new` creates exactly one
 different durable SID on the current authenticated socket, and that authorized
 execution succeeds while chat is blocked and again after a fresh chat reply.
 
-To run both scenarios with a race-instrumented Shell Body and harness, use the
+The process-restart scenarios stop and restart only the daemon with the same
+enrolled state. One verifies the new PID and authenticated socket, same Body
+and SID selected before attach, exactly one total create, and a fresh reply.
+The other has pinned Core refuse the saved SID after restart. A plain client
+stays attached and offers `/new`. A gated, owner-authorized process starts
+while chat is blocked and remains in flight through `/new` and a fresh reply;
+it completes once on that same socket, with no cancellation or replay. A third
+daemon process selects the replacement SID without another create.
+
+To run the suite with a race-instrumented Shell Body and harness, use the
 same Core binaries and replace the final build and test commands with:
 
 ```sh
