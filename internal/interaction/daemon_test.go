@@ -33,7 +33,7 @@ func TestDaemonChatKeepsSessionAcrossAttachmentsAndTransport(t *testing.T) {
 	}
 	reqs := make(chan ChatRequest)
 	ended := make(chan error, 1)
-	go func() { ended <- ServeDaemonChat(ctx, dial, "core", reqs) }()
+	go func() { ended <- ServeDaemonChat(ctx, dial, "core", reqs, DaemonSessionState{}) }()
 	defer func() {
 		cancel()
 		if err := <-ended; err != nil {
@@ -97,9 +97,9 @@ func TestDaemonChatOnlyOffersReplacementOnSessionUnavailable(t *testing.T) {
 		result func(string) []byte
 		want   bool
 	}{
-		{"unavailable", errorResult, true},
+		{"unavailable", func(id string) []byte { return errorResult(id, core5.TypeSelect) }, true},
 		{"unrelated error", func(id string) []byte {
-			return bytes.ReplaceAll(errorResult(id), []byte("session_unavailable"), []byte("handler_unavailable"))
+			return bytes.ReplaceAll(errorResult(id, core5.TypeSelect), []byte("session_unavailable"), []byte("handler_unavailable"))
 		}, false},
 		{"unexpected inactive SID", func(id string) []byte { return activeResult(id, "wrong", "closed") }, false},
 	} {

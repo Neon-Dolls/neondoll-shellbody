@@ -15,6 +15,10 @@ func Listen(path string) (*net.UnixListener, func(), error) {
 	return nil, nil, fmt.Errorf("local chat daemon sockets are unsupported on %s", runtime.GOOS)
 }
 
+func OpenSessionStore(dir string, binding SessionBinding) (*SessionStore, string, error) {
+	return nil, "", fmt.Errorf("local chat daemon state is unsupported on %s", runtime.GOOS)
+}
+
 // Attach reports that the local chat transport is unavailable.
 func Attach(ctx context.Context, path string, in io.Reader, out io.Writer) error {
 	if ctx.Err() != nil {

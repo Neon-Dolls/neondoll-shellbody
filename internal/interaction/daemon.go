@@ -40,11 +40,19 @@ type ChatResponse struct {
 	Err       error
 }
 
+// DaemonSessionState supplies the last confirmed ID and, when set, records
+// confirmed transitions before exposing them to local chat. Persist receives
+// an empty next ID only when Core confirms closing the previous ID.
+type DaemonSessionState struct {
+	ID      string
+	Persist func(previous, next string) error
+}
+
 // ServeDaemonChat owns the sole authenticated link and the current Core SID.
 // It connects before any terminal attaches, reconnects while detached, and
 // never closes the conversation on a local hangup or daemon shutdown.
-func ServeDaemonChat(ctx context.Context, dial Dialer, doll string, requests <-chan ChatRequest) error {
-	var c daemonChat
+func ServeDaemonChat(ctx context.Context, dial Dialer, doll string, requests <-chan ChatRequest, state DaemonSessionState) error {
+	c := daemonChat{sid: state.ID, persist: state.Persist}
 	backoff := reconnectInitialDelay
 	for ctx.Err() == nil {
 		live, err := dial(ctx)
@@ -76,6 +84,7 @@ type daemonChat struct {
 	sid     string
 	blocked error
 	pending *daemonMutation
+	persist func(previous, next string) error
 }
 
 // The local wait can end before Core's mutation does. Keep the correlation
@@ -244,18 +253,31 @@ func (c *daemonChat) acceptMutationResult(frame []byte) (ChatResponse, bool) {
 	sid := r.Payload.Session.ID
 	switch req.Type {
 	case core5.TypeCreate:
-		if sid == c.sid {
+		if sid == c.sid || r.Payload.Session.Status != "active" {
 			return ChatResponse{}, false
 		}
-		c.sid, c.blocked = sid, nil
+		return c.confirmMutation(sid, sid), true
 	case core5.TypeClose:
-		if sid != req.Payload.SessionID {
+		if sid != req.Payload.SessionID || sid != c.sid || r.Payload.Session.Status != "closed" {
 			return ChatResponse{}, false
 		}
-		if c.sid == sid {
-			c.sid = ""
+		return c.confirmMutation(sid, ""), true
+	}
+	return ChatResponse{}, false
+}
+
+func (c *daemonChat) confirmMutation(resultID, nextID string) ChatResponse {
+	previous := c.sid
+	c.sid, c.blocked = nextID, nil
+	c.pending = nil
+	if c.persist != nil {
+		if err := c.persist(previous, nextID); err != nil {
+			// Core already acted. Do not retry the wire request or let chat
+			// mutate state again without a usable local record. Execution
+			// keeps sharing this authenticated connection.
+			c.blocked = fmt.Errorf("Core confirmed the change, but local chat state could not be saved: %w", err)
+			return ChatResponse{Err: c.blocked}
 		}
 	}
-	c.pending = nil
-	return ChatResponse{SessionID: sid}, true
+	return ChatResponse{SessionID: resultID}
 }

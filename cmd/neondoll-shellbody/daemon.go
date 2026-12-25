@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Neon-Dolls/neondoll-shellbody/internal/body"
+	"github.com/Neon-Dolls/neondoll-shellbody/internal/enrollment"
 	"github.com/Neon-Dolls/neondoll-shellbody/internal/execution"
 	"github.com/Neon-Dolls/neondoll-shellbody/internal/execution/process"
 	"github.com/Neon-Dolls/neondoll-shellbody/internal/interaction"
@@ -79,6 +80,14 @@ func runDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
+	sessionStore, sid, err := localchat.OpenSessionStore(store.Dir(), localchat.SessionBinding{
+		BodyID: mat.Record.BodyID, CoreID: mat.Record.CoreID,
+		BodyKey: mat.Identity.Fingerprint(), CoreKey: enrollment.EncodeRawURL(mat.PublicKey),
+	})
+	if err != nil {
+		return fmt.Errorf("open daemon chat state: %w", err)
+	}
+	defer sessionStore.Close()
 	listener, cleanup, err := localchat.Listen(path)
 	if err != nil {
 		return err
@@ -111,7 +120,13 @@ func runDaemon(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "connected to Core %s as body_id=%s (auth session=%s)\n", mat.Record.CoreID, mat.Record.BodyID, id)
 		return sess, nil
-	}, *doll, requests)
+	}, *doll, requests, interaction.DaemonSessionState{ID: sid, Persist: func(previous, next string) error {
+		err := sessionStore.Update(previous, next)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cannot persist confirmed chat session change: %v\n", err)
+		}
+		return err
+	}})
 	cancel()
 	return errors.Join(chatErr, <-localDone)
 }

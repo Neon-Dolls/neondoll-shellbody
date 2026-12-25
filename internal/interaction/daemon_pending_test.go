@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -46,12 +47,13 @@ func (w *daemonWire) session() Session {
 	}
 }
 
-func startDaemonTest(t *testing.T, dial Dialer) (call func(ChatOperation) <-chan ChatResponse, stop func()) {
+func startDaemonTest(t *testing.T, dial Dialer, state DaemonSessionState) (call func(ChatOperation) <-chan ChatResponse, stop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	reqs := make(chan ChatRequest)
 	done := make(chan error, 1)
-	go func() { done <- ServeDaemonChat(ctx, dial, "default", reqs) }()
+
+	go func() { done <- ServeDaemonChat(ctx, dial, "default", reqs, state) }()
 	stop = func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -84,7 +86,8 @@ func closeResult(corr, sid string) []byte {
 func TestDaemonChatInstallsLateCreateWhileIdle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wire := newDaemonWire()
-		call, stop := startDaemonTest(t, func(context.Context) (Session, error) { return wire.session(), nil })
+		var commits [][2]string
+		call, stop := startDaemonTest(t, func(context.Context) (Session, error) { return wire.session(), nil }, captureSessionCommits(&commits))
 		defer stop()
 
 		opening := call(ChatAttach)
@@ -103,11 +106,13 @@ func TestDaemonChatInstallsLateCreateWhileIdle(t *testing.T) {
 		if len(wire.requests) != 0 {
 			t.Fatalf("unexpected mutation while create unresolved: %+v", <-wire.requests)
 		}
+		assertSessionCommits(t, commits)
 		wire.inbox <- okResult(create.ID, "late-sid")
 		synctest.Wait() // let the daemon process the result with no local caller
 		if res := <-call(ChatAttach); res.Err != nil || res.SessionID != "late-sid" {
 			t.Fatalf("attach after late create = %+v, want late-sid", res)
 		}
+		assertSessionCommits(t, commits, [2]string{"", "late-sid"})
 		select {
 		case req := <-wire.requests:
 			t.Fatalf("unexpected additional request %+v", req)
@@ -119,7 +124,8 @@ func TestDaemonChatInstallsLateCreateWhileIdle(t *testing.T) {
 func TestDaemonChatAppliesLateCloseOnlyToItsSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wire := newDaemonWire()
-		call, stop := startDaemonTest(t, func(context.Context) (Session, error) { return wire.session(), nil })
+		var commits [][2]string
+		call, stop := startDaemonTest(t, func(context.Context) (Session, error) { return wire.session(), nil }, captureSessionCommits(&commits))
 		defer stop()
 
 		opening := call(ChatAttach)
@@ -152,6 +158,7 @@ func TestDaemonChatAppliesLateCloseOnlyToItsSession(t *testing.T) {
 			t.Fatalf("unexpected mutation while close unresolved: %+v", <-wire.requests)
 		}
 
+		assertSessionCommits(t, commits, [2]string{"", "first"})
 		wire.inbox <- closeResult(closed.ID, "first")
 		synctest.Wait()
 		reopening := call(ChatAttach)
@@ -177,6 +184,7 @@ func TestDaemonChatAppliesLateCloseOnlyToItsSession(t *testing.T) {
 		if res := <-call(ChatAttach); res.Err != nil || res.SessionID != "second" {
 			t.Fatalf("attach after duplicates = %+v, want second", res)
 		}
+		assertSessionCommits(t, commits, [2]string{"", "first"}, [2]string{"first", ""}, [2]string{"", "second"})
 		if len(wire.requests) != 0 {
 			t.Fatalf("unexpected extra mutation: %+v", <-wire.requests)
 		}
@@ -185,7 +193,8 @@ func TestDaemonChatAppliesLateCloseOnlyToItsSession(t *testing.T) {
 
 func TestDaemonChatDrainsQueuedMutationBeforeLeavingDeadLink(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		wire, chat := newDaemonWire(), new(daemonChat)
+		var commits [][2]string
+		wire, chat := newDaemonWire(), &daemonChat{persist: captureSessionCommits(&commits).Persist}
 		live := wire.session()
 		if res, drop := chat.handle(t.Context(), live, "default", ChatRequest{Operation: ChatAttach}); !errors.Is(res.Err, context.DeadlineExceeded) || drop {
 			t.Fatalf("attach = %+v, drop=%v, want local timeout", res, drop)
@@ -201,6 +210,7 @@ func TestDaemonChatDrainsQueuedMutationBeforeLeavingDeadLink(t *testing.T) {
 		if chat.sid != "confirmed-before-disconnect" {
 			t.Fatalf("retained SID = %q, want confirmed-before-disconnect", chat.sid)
 		}
+		assertSessionCommits(t, commits, [2]string{"", "confirmed-before-disconnect"})
 		if len(wire.requests) != 0 {
 			t.Fatalf("unexpected extra mutation: %+v", <-wire.requests)
 		}
@@ -230,7 +240,7 @@ func TestDaemonChatRetainsUnconfirmedMutationAcrossReconnect(t *testing.T) {
 					}
 					dials <- second
 					return second.session(), nil
-				})
+				}, DaemonSessionState{})
 				defer stop()
 				<-dials
 				if tt.target != "" {
@@ -267,5 +277,19 @@ func TestDaemonChatRetainsUnconfirmedMutationAcrossReconnect(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func captureSessionCommits(commits *[][2]string) DaemonSessionState {
+	return DaemonSessionState{Persist: func(previous, next string) error {
+		*commits = append(*commits, [2]string{previous, next})
+		return nil
+	}}
+}
+
+func assertSessionCommits(t *testing.T, got [][2]string, want ...[2]string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Fatalf("persisted transitions = %q, want %q", got, want)
 	}
 }
