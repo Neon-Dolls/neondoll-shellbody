@@ -3,6 +3,8 @@
 The NeonDoll **Shell Body** reference implementation — lets a Doll inhabit a
 terminal.
 
+**Running in Podman?** Start with the [container quickstart](docs/container-quickstart.md).
+
 This repository implements **M1 — A Doll Has a Terminal**: a standalone
 terminal Body with a stable persistent identity, implementation metadata, a
 configurable state directory, and a clean interactive terminal lifecycle. It
